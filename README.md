@@ -95,3 +95,16 @@ publish.bat
 ```
 
 `publish.bat` 会执行自包含 Release 编译，并将产物和 README 打包为 `publish/UAssetExporter.zip`。
+
+## 技术架构
+
+| 组件 | 说明 |
+|------|------|
+| [UAssetAPI](https://github.com/atenfyr/UAssetAPI) | .uasset 文件解析库，支持 UE4/UE5 |
+| [YamlDotNet](https://github.com/aaubry/YamlDotNet) | YAML 序列化 |
+| [docopt.net](https://github.com/docopt/docopt.net) | 命令行参数解析 |
+| .NET 8 | 运行时，发布时自包含无需用户安装 |
+
+## License
+
+[MIT](LICENSE)
