@@ -6,6 +6,7 @@
 
 - 导出 uasset 为结构化 YAML，支持属性、DataTable、蓝图节点等
 - diff 两个 uasset 文件，自动调用外部 diff 工具展示差异
+- 一键注册为 TortoiseSVN / TortoiseGit 的 .uasset diff viewer
 - 完整覆盖对游戏逻辑有影响的数据，确保 uasset 变更不会静默丢失
 
 ### 导出覆盖范围
@@ -20,7 +21,27 @@
 | 非 NormalExport 块 | MD5 hash 兜底 |
 | 大字节数组 / 未知二进制属性 | MD5 hash |
 
+## 快速开始
+
+### 安装配置
+
+双击 `UAssetExporter.exe`（或执行 `UAssetExporter setup`），自动注册为 TortoiseSVN / TortoiseGit 的 `.uasset` diff viewer。配置成功后会弹出提示框。
+
+配置完成后，在 TortoiseSVN/TortoiseGit 中对 `.uasset` 文件执行 diff 操作时，会自动调用本工具进行比较。
+
 ## 命令行用法
+
+### setup — 注册为 Tortoise diff 工具
+
+```
+UAssetExporter setup
+```
+
+双击 exe 等同于执行此命令。会将以下命令写入注册表：
+
+```
+"<exe路径>" diff --base %base --mine %mine
+```
 
 ### export — 导出为 YAML
 
@@ -69,8 +90,8 @@ UAssetExporter diff --base=BP_Character_old.uasset --mine=BP_Character_new.uasse
 # Debug 编译
 dotnet build src/UAssetExporter/UAssetExporter.csproj
 
-# Release 编译（自包含，无需目标机器安装 .NET）
-dotnet publish src/UAssetExporter/UAssetExporter.csproj -c Release -r win-x64 --self-contained
+# Release 编译 + 打包（推荐）
+publish.bat
 ```
 
-编译产物位于 `src/UAssetExporter/bin/` 对应目录下。
+`publish.bat` 会执行自包含 Release 编译，并将产物和 README 打包为 `publish/UAssetExporter.zip`。

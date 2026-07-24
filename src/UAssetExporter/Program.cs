@@ -9,11 +9,13 @@ using YamlDotNet.Serialization.NamingConventions;
 const string usage = @"UAssetExporter - 将 UE .uasset 文件转换为可读格式
 
 Usage:
+  UAssetExporter setup
   UAssetExporter export --asset=<path> --output=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
   UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
   UAssetExporter -h | --help
 
 Commands:
+  setup     注册为 TortoiseSVN/TortoiseGit 的 .uasset diff 工具
   export    将 .uasset 文件导出为 YAML 格式
   diff      比较两个 .uasset 文件的差异（转为 YAML 后调用可视化 diff 工具）
 
@@ -27,7 +29,12 @@ Options:
   --engine-version=<ver>        UE 版本: 5.0-5.6 [default: 5.6]
 ";
 
-var arguments = new Docopt().Apply(usage, args, exit: true)!;
+var arguments = new Docopt().Apply(usage, args.Length == 0 ? new[] { "setup" } : args, exit: true)!;
+
+if (arguments["setup"].IsTrue)
+{
+    return TortoiseDiffSetup.Run();
+}
 
 if (arguments["export"].IsTrue)
 {
