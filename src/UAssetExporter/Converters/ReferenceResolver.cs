@@ -119,4 +119,39 @@ public class ReferenceResolver
 
         return "Unknown";
     }
+
+    /// <summary>
+    /// 获取所有 Import 条目的路径列表（外部依赖）
+    /// </summary>
+    public List<string> GetAllImportPaths()
+    {
+        var paths = new List<string>();
+        if (_asset.Imports == null) return paths;
+
+        for (int i = 0; i < _asset.Imports.Count; i++)
+        {
+            var import = _asset.Imports[i];
+            // 构建完整路径
+            var parts = new List<string>();
+            parts.Add(import.ObjectName.ToString());
+
+            var current = import.OuterIndex;
+            while (current != null && current.Index != 0)
+            {
+                if (current.IsImport())
+                {
+                    var outer = current.ToImport(_asset);
+                    if (outer == null) break;
+                    parts.Add(outer.ObjectName.ToString());
+                    current = outer.OuterIndex;
+                }
+                else break;
+            }
+
+            parts.Reverse();
+            paths.Add(string.Join(".", parts));
+        }
+
+        return paths;
+    }
 }

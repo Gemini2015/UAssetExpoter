@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using UAssetAPI;
 using UAssetAPI.ExportTypes;
 using UAssetAPI.PropertyTypes.Structs;
@@ -32,10 +33,22 @@ public class GenericExporter : IAssetExporter
                 if (exportData != null)
                     exports.Add(exportData);
             }
+            else
+            {
+                // 非 NormalExport（如 RawExport）：输出 hash 兜底
+                var rawData = ExportRawObject(export, resolver);
+                if (rawData != null)
+                    exports.Add(rawData);
+            }
         }
 
         if (exports.Count > 0)
             result["Exports"] = exports;
+
+        // Import Table：导出外部依赖列表
+        var imports = resolver.GetAllImportPaths();
+        if (imports.Count > 0)
+            result["Imports"] = imports;
 
         return result;
     }
@@ -84,13 +97,30 @@ public class GenericExporter : IAssetExporter
 
     protected virtual bool ShouldSkipExport(string name)
     {
-        // 跳过编辑器 metadata
-        if (name.StartsWith("EdGraph_", StringComparison.Ordinal))
-            return true;
-        if (name == "EdGraphSchema_K2")
-            return true;
-
         return false;
+    }
+
+    private Dictionary<string, object?>? ExportRawObject(Export export, ReferenceResolver resolver)
+    {
+        var name = export.ObjectName.ToString();
+        if (ShouldSkipExport(name))
+            return null;
+
+        var className = resolver.GetExportClassName(export.ClassIndex);
+        var data = new Dictionary<string, object?>
+        {
+            ["Name"] = name,
+            ["Class"] = className,
+        };
+
+        // 对 Extras 字段计算 hash
+        if (export.Extras != null && export.Extras.Length > 0)
+        {
+            var hash = MD5.HashData(export.Extras);
+            data["DataHash"] = $"md5[{Convert.ToHexString(hash).ToLower()}]";
+        }
+
+        return data;
     }
 
     private string GetAssetPath(UAsset asset)

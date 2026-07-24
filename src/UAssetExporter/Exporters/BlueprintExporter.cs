@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using UAssetAPI;
 using UAssetAPI.ExportTypes;
 using UAssetAPI.PropertyTypes.Objects;
@@ -187,23 +188,29 @@ public class BlueprintExporter : GenericExporter
                     {
                         graph["NodeCount"] = funcExport.ScriptBytecode.Length;
                         var nodes = funcExport.ScriptBytecode
-                            .Take(50) // 限制输出量
                             .Select(expr => expr.GetType().Name)
                             .ToList();
                         graph["Nodes"] = nodes;
                     }
-                    else if (funcExport.ScriptBytecodeRaw != null)
+
+                    if (funcExport.ScriptBytecodeRaw != null)
                     {
-                        graph["BytecodeSize"] = funcExport.ScriptBytecodeRaw.Length;
+                        var hash = MD5.HashData(funcExport.ScriptBytecodeRaw);
+                        graph["BytecodeHash"] = $"md5[{Convert.ToHexString(hash).ToLower()}]";
                     }
                 }
                 else
                 {
-                    // Minimal 模式：只显示名称和字节码大小
+                    // Minimal 模式：名称 + 字节码大小 + hash
                     if (funcExport.ScriptBytecode != null)
                         graph["NodeCount"] = funcExport.ScriptBytecode.Length;
-                    else if (funcExport.ScriptBytecodeRaw != null)
+
+                    if (funcExport.ScriptBytecodeRaw != null)
+                    {
                         graph["BytecodeSize"] = funcExport.ScriptBytecodeRaw.Length;
+                        var hash = MD5.HashData(funcExport.ScriptBytecodeRaw);
+                        graph["BytecodeHash"] = $"md5[{Convert.ToHexString(hash).ToLower()}]";
+                    }
                 }
 
                 graphs.Add(graph);
@@ -234,15 +241,6 @@ public class BlueprintExporter : GenericExporter
                 if (className == "BlueprintGeneratedClass") continue;
                 if (ShouldSkipExport(name)) continue;
 
-                // minimal 模式下跳过蓝图编辑器节点
-                if (options.BlueprintDetail == BlueprintDetail.Minimal)
-                {
-                    if (className.StartsWith("K2Node_") ||
-                        className.StartsWith("EdGraphNode_") ||
-                        className == "EdGraph" ||
-                        className == "SCS_Node")
-                        continue;
-                }
 
                 // 跳过无属性的
                 if (normalExport.Data == null || normalExport.Data.Count == 0) continue;
@@ -264,8 +262,7 @@ public class BlueprintExporter : GenericExporter
     {
         if (base.ShouldSkipExport(name)) return true;
 
-        // 蓝图编辑器内部数据
-        if (name == "EventGraph") return true;
+        // SKEL_ 是编辑器骨骼预览，__pf 是编辑器缓存数据，无逻辑意义
         if (name.StartsWith("SKEL_")) return true;
         if (name.Contains("__pf")) return true;
 
