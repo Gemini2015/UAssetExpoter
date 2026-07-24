@@ -1,5 +1,6 @@
 using UAssetAPI;
 using UAssetAPI.ExportTypes;
+using UAssetAPI.PropertyTypes.Structs;
 using UAssetExporter.Converters;
 
 namespace UAssetExporter.Exporters;
@@ -62,6 +63,20 @@ public class GenericExporter : IAssetExporter
             var properties = converter.ConvertProperties(export.Data);
             if (properties.Count > 0)
                 data["Properties"] = properties;
+        }
+
+        // DataTable 的行数据存储在 Table 属性中，需要额外导出
+        if (export is DataTableExport dataTableExport && dataTableExport.Table?.Data != null)
+        {
+            var rows = new Dictionary<string, object?>();
+            foreach (var row in dataTableExport.Table.Data)
+            {
+                var rowName = row.Name.ToString();
+                var rowData = converter.ConvertProperties(row.Value);
+                rows[rowName] = rowData;
+            }
+            if (rows.Count > 0)
+                data["Rows"] = rows;
         }
 
         return data;
