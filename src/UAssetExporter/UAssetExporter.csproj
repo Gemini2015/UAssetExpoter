@@ -16,4 +16,9 @@
     <PackageReference Include="YamlDotNet" Version="18.1.0" />
   </ItemGroup>
 
+  <!-- 蓝图 graph diff 的 HTML 报告资产（单文件自包含报告，运行时从程序集清单读取）。 -->
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\GraphViewer\**\*" />
+  </ItemGroup>
+
 </Project>

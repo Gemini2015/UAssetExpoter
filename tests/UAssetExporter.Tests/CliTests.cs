@@ -352,6 +352,8 @@ public class CliTests
         IReadOnlyDictionary<string, string>? environment,
         params string[] arguments)
     {
+        // Round-2：Debug 产物缺失/落后于源码时补建（不改变任何旧断言语义）。
+        CliBuildGuard.EnsureBuilt();
         Assert.True(File.Exists(TestPaths.MainExporterDll),
             $"未找到 CLI 构建产物: {TestPaths.MainExporterDll}（应先构建主工程/测试工程）");
 

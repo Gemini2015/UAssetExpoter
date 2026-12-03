@@ -5,6 +5,8 @@ using DocoptNet;
 using UAssetAPI;
 using UAssetAPI.UnrealTypes;
 using UAssetExporter;
+using UAssetExporter.BlueprintGraph;
+using UAssetExporter.BlueprintGraph.Render;
 using UAssetExporter.Diff;
 using UAssetExporter.Exporters;
 
@@ -21,22 +23,24 @@ Usage:
 Commands:
   setup     注册为 TortoiseSVN/TortoiseGit 的 .uasset / .umap diff 工具
   export    将 .uasset 文件导出为 YAML 格式
-  diff      比较两个 .uasset 文件的差异（默认 GUI 模式退出码恒为 0；报告模式返回 0/1/2）
+  diff      比较两个 .uasset 文件的差异（默认 GUI 模式退出码恒为 0；报告模式返回 0/1/2：1=语义 diff 或图 diff 有变化）
 
 Options:
   -h --help                     显示帮助
   --asset=<path>                uasset 文件路径
-  --output=<path>               export: 输出 YAML 路径；diff: 报告输出路径（不启动 GUI）
+  --output=<path>               export: 输出 YAML 路径；diff: 报告输出路径（不启动 GUI）；
+                                未显式给 --format 时，以 .html/.htm 结尾自动使用 html 格式
   --base=<path>                 旧版本 uasset 文件路径
   --mine=<path>                 新版本 uasset 文件路径
   --blueprint-detail=<level>    蓝图详细程度: minimal|full [default: minimal]
   --engine-version=<ver>        UE 版本: 5.0-5.6 [default: 5.6]
-  --format=<format>             diff 报告格式: console|text|markdown|json（不启动 GUI，退出码 0/1/2）
+  --format=<format>             diff 报告格式: console|text|markdown|json|html（不启动 GUI，退出码 0/1/2）；
+                                html 为可视化报告（语义 diff + 图 diff + 单文件自包含 HTML）
   --quiet                       diff 只返回退出码，不输出报告内容
   --gui                         diff 强制使用外部 GUI diff 工具（不能与 --format/--output/--quiet 同时使用；legacy GUI 退出码恒为 0）
-  --ignore=<glob>               diff 忽略规则 glob（可重复，* 段内任意字符、? 段内单字符）
-  --ignore-file=<path>          diff 忽略规则文件（每行一条，# 开头为注释）
-  --ignore-payloads             diff 忽略所有二进制载荷兜底差异（Payloads.* / *Hash / *Size）
+  --ignore=<glob>               diff 忽略规则 glob（仅作用于 YAML 语义 diff、不影响图 diff；可重复，* 段内任意字符、? 段内单字符）
+  --ignore-file=<path>          diff 忽略规则文件（仅作用于 YAML 语义 diff；每行一条，# 开头为注释）
+  --ignore-payloads             diff 忽略所有二进制载荷兜底差异（仅作用于 YAML 语义 diff）
 
 Parser watchdog（仅 export/diff 解析阶段启用；--help/setup 不启用）:
   UASSET_EXPORTER_TIMEOUT_SECONDS  解析超时秒数（默认 600；大资产可提高）
@@ -234,17 +238,22 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
     }
 
     var format = GetString(arguments, "--format");
+    var outputPath = GetString(arguments, "--output");
     if (format is not null)
     {
         format = format.ToLowerInvariant();
-        if (format is not ("console" or "text" or "markdown" or "json"))
+        if (format is not ("console" or "text" or "markdown" or "json" or "html"))
         {
-            Console.Error.WriteLine($"错误: 不支持的 --format \"{format}\"，支持: console|text|markdown|json。");
+            Console.Error.WriteLine($"错误: 不支持的 --format \"{format}\"，支持: console|text|markdown|json|html。");
             return 2;
         }
     }
+    else if (outputPath is not null && HasHtmlExtension(outputPath))
+    {
+        // 契约 §2：未显式给 --format、--output 以 .html/.htm 结尾时自动按 html 报告处理。
+        format = "html";
+    }
 
-    var outputPath = GetString(arguments, "--output");
     var quiet = GetFlag(arguments, "--quiet");
     var gui = GetFlag(arguments, "--gui");
     var ignorePayloads = GetFlag(arguments, "--ignore-payloads");
@@ -339,6 +348,9 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
         return RunGuiDiff(basePath, minePath, baseRoot, mineRoot, report);
 
     var reportFormat = format ?? (outputPath is not null ? "text" : "console");
+    if (reportFormat == "html")
+        return RunHtmlReportMode(report, outputPath, quiet, basePath, minePath, ueVersion);
+
     return RunReportMode(report, reportFormat, outputPath, quiet, basePath, minePath);
 }
 
@@ -431,6 +443,168 @@ static int RunReportMode(
     }
 
     return report.HasChanges ? 1 : 0;
+}
+
+/// <summary>--output 是否以 .html/.htm 结尾（用于未给 --format 时自动选择 html 报告）。</summary>
+static bool HasHtmlExtension(string path)
+{
+    return path.EndsWith(".html", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// --format=html：在既有语义 diff 结果之上追加图提取 / 图 diff，并生成单文件自包含 HTML 报告。
+/// 退出码：生成/写入致命错误 2；语义 diff 或图 diff 有变化 1；全部无变化 0。
+/// 图提取失败按契约降级为 warning，不使命令失败。
+/// </summary>
+static int RunHtmlReportMode(
+    DiffReport report,
+    string? outputPath,
+    bool quiet,
+    string basePath,
+    string minePath,
+    EngineVersion ueVersion)
+{
+    var extraWarnings = new List<GraphWarning>();
+    var degradationWarnings = new List<string>();
+
+    var baseGraph = ExtractGraphForReport("基准侧", basePath, ueVersion, extraWarnings, degradationWarnings);
+    var mineGraph = ExtractGraphForReport("对比侧", minePath, ueVersion, extraWarnings, degradationWarnings);
+
+    GraphDiffResult? graphDiff = null;
+    if (baseGraph.IsSupported && mineGraph.IsSupported)
+    {
+        try
+        {
+            graphDiff = GraphDiffEngine.Compare(baseGraph.Document, mineGraph.Document);
+        }
+        catch (Exception exception)
+        {
+            var message = "图 diff 计算失败（已降级为无图 diff）: " + DescribeException(exception);
+            extraWarnings.Add(new GraphWarning("graph-diff", message));
+            degradationWarnings.Add(message);
+        }
+    }
+
+    string html;
+    try
+    {
+        html = GraphHtmlReport.Render(new GraphHtmlReportInput
+        {
+            BaseAssetPath = basePath,
+            MineAssetPath = minePath,
+            BaseGraph = baseGraph,
+            MineGraph = mineGraph,
+            GraphDiff = graphDiff,
+            SemanticDiff = report,
+            ExtraWarnings = extraWarnings,
+        });
+    }
+    catch (Exception exception)
+    {
+        WriteError("生成 HTML 报告失败", exception);
+        return 2;
+    }
+
+    if (outputPath is not null)
+    {
+        try
+        {
+            var outputDirectory = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(outputDirectory) && !Directory.Exists(outputDirectory))
+                Directory.CreateDirectory(outputDirectory);
+
+            File.WriteAllText(outputPath, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        }
+        catch (Exception exception)
+        {
+            WriteError($"写入 HTML 报告文件失败 ({outputPath})", exception);
+            return 2;
+        }
+    }
+
+    if (!quiet)
+    {
+        var summaryLine = FormatGraphSummaryLine(graphDiff, baseGraph, mineGraph);
+        if (outputPath is not null)
+        {
+            Console.WriteLine($"报告已写入: {outputPath}");
+            Console.WriteLine(summaryLine);
+        }
+        else
+        {
+            // 无 --output 时 HTML 本体写 stdout（可重定向保存）；摘要/警告走 stderr，避免污染报告内容。
+            Console.Out.Write(html);
+            Console.Error.WriteLine(summaryLine);
+        }
+
+        foreach (var warning in degradationWarnings)
+            Console.Error.WriteLine($"警告: {warning}");
+
+        var parseWarningCount = baseGraph.Warnings.Count
+            + mineGraph.Warnings.Count
+            + (graphDiff?.Warnings.Count ?? 0);
+        if (parseWarningCount > 0)
+            Console.Error.WriteLine($"警告: 图提取/图 diff 共 {parseWarningCount} 条解析警告（详见 HTML 报告）。");
+    }
+
+    return report.HasChanges || (graphDiff?.HasChanges ?? false) ? 1 : 0;
+}
+
+/// <summary>提取单侧图文档：独立 ParseWatchdog + 独立 try/catch，失败降级为 warning（不使命令失败）。</summary>
+static GraphExtractionResult ExtractGraphForReport(
+    string sideLabel,
+    string assetPath,
+    EngineVersion ueVersion,
+    List<GraphWarning> extraWarnings,
+    List<string> degradationWarnings)
+{
+    try
+    {
+        using var watchdog = new ParseWatchdog($"解析资产 {assetPath}");
+        var result = BlueprintGraphExtractor.Extract(assetPath, ueVersion);
+        if (!result.IsSupported)
+        {
+            var reason = string.IsNullOrWhiteSpace(result.UnsupportedReason)
+                ? "不是蓝图或图解析不受支持"
+                : result.UnsupportedReason!;
+            degradationWarnings.Add($"{sideLabel}图解析不可用（图 diff 已降级）：{reason}");
+        }
+
+        return result;
+    }
+    catch (Exception exception)
+    {
+        var message = DescribeException(exception);
+        extraWarnings.Add(new GraphWarning("extract", $"{sideLabel}图提取失败（已降级为无图数据）：{message}"));
+        degradationWarnings.Add($"{sideLabel}图提取失败（已降级为无图数据）：{message}");
+        return new GraphExtractionResult
+        {
+            IsSupported = false,
+            UnsupportedReason = "图提取失败：" + message,
+        };
+    }
+}
+
+/// <summary>非 quiet 时控制台输出的一行图摘要（契约 §2.7 示例格式）。</summary>
+static string FormatGraphSummaryLine(
+    GraphDiffResult? graphDiff,
+    GraphExtractionResult baseGraph,
+    GraphExtractionResult mineGraph)
+{
+    if (graphDiff is null)
+    {
+        if (baseGraph.IsSupported && mineGraph.IsSupported)
+            return "图 diff: 不可用（图 diff 计算失败，已降级为无图差异）";
+
+        var reason = !baseGraph.IsSupported ? baseGraph.UnsupportedReason : mineGraph.UnsupportedReason;
+        return "图 diff: 不可用（非蓝图或图解析不受支持）"
+            + (string.IsNullOrWhiteSpace(reason) ? "" : $"：{reason}");
+    }
+
+    // 两侧都支持时以对比侧（mine）统计为主；退化时用可用的一侧。
+    var stats = mineGraph.IsSupported ? mineGraph.Stats : baseGraph.Stats;
+    return $"图 diff: {stats.Graphs} 图 / {stats.Nodes} 节点 / {graphDiff.Summary.TotalChanges} 图变化";
 }
 
 static Dictionary<string, object?> ExportAsset(string assetPath, EngineVersion ueVersion, ExportOptions options)
