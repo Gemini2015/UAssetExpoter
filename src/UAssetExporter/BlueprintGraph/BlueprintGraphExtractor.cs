@@ -4,6 +4,7 @@ using UAssetAPI.ExportTypes;
 using UAssetAPI.PropertyTypes.Objects;
 using UAssetAPI.PropertyTypes.Structs;
 using UAssetAPI.UnrealTypes;
+using UAssetExporter.Parsing;
 
 namespace UAssetExporter.BlueprintGraph;
 
@@ -148,6 +149,9 @@ internal sealed class GraphExtractorCore
     private readonly AssetReferenceResolver _references;
     private readonly VersionGates _gates;
     private readonly List<GraphWarning> _warnings = new();
+    private string[] _exportClassNames = Array.Empty<string>();
+    private int _qualifiedDuplicateGraphNameCount;
+    private string _qualifiedDuplicateGraphNameExample = string.Empty;
 
     public GraphExtractorCore(UAsset asset, string assetPath, string fileName, string engineVersionText, GraphExtractionOptions options)
     {
@@ -205,7 +209,7 @@ internal sealed class GraphExtractorCore
             // 可选字段，忽略
         }
 
-        // ---- 1) 每个导出的类名 + 识别 EdGraph 导出 ----
+        // ---- 1) 每个导出的类名 + 识别 EdGraph / AnimGraph 导出 ----
         int exportCount = exports.Count;
         var classNames = new string[exportCount];
         for (int i = 0; i < exportCount; i++)
@@ -213,6 +217,8 @@ internal sealed class GraphExtractorCore
             Export? export = exports[i];
             classNames[i] = export == null ? "Unknown" : _references.ClassNameOf(export.ClassIndex);
         }
+
+        _exportClassNames = classNames;
 
         var graphExportIndices = new List<int>();
         for (int i = 0; i < exportCount; i++)
@@ -226,6 +232,21 @@ internal sealed class GraphExtractorCore
             return Unsupported(result, DescribeUnsupportedReason(classNames));
         }
 
+        // 图导出自身的 Nodes 列表是「哪些导出是图节点」的权威来源：
+        // AnimGraph 模块的图（AnimationGraph / AnimationStateGraph / AnimationStateMachineGraph /
+        // AnimationTransitionGraph）节点类名不在 K2Node*/EdGraphNode 规则内，优先按 Nodes 列表归属。
+        var listedNodeGraph = new Dictionary<int, int>();
+        foreach (int graphIndex in graphExportIndices)
+        {
+            List<int>? listedNodes = GetNodeListFromGraphExport(exports[graphIndex]);
+            if (listedNodes == null) continue;
+            foreach (int nodeExportIndex in listedNodes)
+            {
+                if (nodeExportIndex < 0 || nodeExportIndex >= exportCount) continue;
+                listedNodeGraph[nodeExportIndex] = graphIndex;
+            }
+        }
+
         // ---- 2) 发现 UEdGraphNode 导出 ----
         var nodeInfos = new Dictionary<int, NodeExportInfo>();
         for (int i = 0; i < exportCount; i++)
@@ -233,17 +254,36 @@ internal sealed class GraphExtractorCore
             Export? export = exports[i];
             if (export == null) continue;
             string className = classNames[i];
-            bool classLooksLikeNode = className.StartsWith("K2Node", StringComparison.Ordinal)
-                                      || className.Contains("EdGraphNode", StringComparison.Ordinal);
-
-            int graphIndex = FindGraphAncestor(export);
-            if (graphIndex < 0 && !classLooksLikeNode) continue;
-
-            if (graphIndex < 0)
+            bool classLooksLikeNode = IsNodeClass(className);
+            int graphIndex;
+            if (listedNodeGraph.TryGetValue(i, out int listedGraphIndex))
             {
-                AddWarning(ParseStages.SkipNode,
-                    "export '" + SafeName(export) + "' (class " + className + ") 看起来是图节点但没有 EdGraph 祖先，已跳过");
-                continue;
+                // 图导出 Nodes 列表里的导出：权威归属（动画图节点只靠类名规则识别不出来）。
+                graphIndex = listedGraphIndex;
+            }
+            else
+            {
+                int ancestorGraphIndex = FindGraphAncestor(export);
+                if (ancestorGraphIndex < 0)
+                {
+                    if (classLooksLikeNode)
+                    {
+                        AddWarning(ParseStages.SkipNode,
+                            "export '" + SafeName(export) + "' (class " + className + ") 看起来是图节点但没有 EdGraph 祖先，已跳过");
+                    }
+
+                    continue;
+                }
+
+                // 未登记在 Nodes 列表中的导出：只接受「类名像图节点」或「直接挂在图下」的导出。
+                // 这样可以排除节点内部子对象（典型：Outer 是 AnimGraphNode 的 AnimGraphNodeBinding_Base），
+                // 避免把它们误判成图节点。
+                if (!classLooksLikeNode && !IsDirectChildOfGraph(export, ancestorGraphIndex))
+                {
+                    continue;
+                }
+
+                graphIndex = ancestorGraphIndex;
             }
 
             nodeInfos[i] = new NodeExportInfo
@@ -256,7 +296,7 @@ internal sealed class GraphExtractorCore
             };
         }
 
-        // ---- 3) 构建 graph DTO（顺序 = 导出表顺序；成员关系 = 外层 EdGraph 祖先）----
+        // ---- 3) 构建 graph DTO（顺序 = 导出表顺序；成员关系 = 外层图祖先 / Nodes 列表）----
         var graphByExportIndex = new Dictionary<int, GraphInfo>();
         var nodeToGraph = new Dictionary<int, GraphInfo>();
         var usedGraphNames = new HashSet<string>(StringComparer.Ordinal);
@@ -265,15 +305,10 @@ internal sealed class GraphExtractorCore
             Export graphExport = exports[graphIndex];
             var graphInfo = new GraphInfo
             {
-                Name = SafeName(graphExport),
-                ClassName = "EdGraph",
+                Name = UniqueGraphName(SafeName(graphExport), graphExport, usedGraphNames),
+                ClassName = classNames[graphIndex],
                 GraphGuid = GetGraphGuid(graphExport),
             };
-
-            if (!usedGraphNames.Add(graphInfo.Name))
-            {
-                AddWarning(ParseStages.ParseGraph, "duplicate graph name '" + graphInfo.Name + "' (export index " + graphIndex.ToString(CultureInfo.InvariantCulture) + ")");
-            }
 
             List<int>? listedNodes = GetNodeListFromGraphExport(graphExport);
             var ordered = new List<int>();
@@ -304,6 +339,13 @@ internal sealed class GraphExtractorCore
             }
         }
 
+        if (_qualifiedDuplicateGraphNameCount > 0)
+        {
+            AddWarning(ParseStages.ParseGraph,
+                _qualifiedDuplicateGraphNameCount.ToString(CultureInfo.InvariantCulture) +
+                " 个重名图已按外层节点名限定（如 '" + _qualifiedDuplicateGraphNameExample + "'）");
+        }
+
         // ---- 4) 解码每个节点（tagged properties + Extras pin 块）----
         var nodeGuidsByExportIndex = new Dictionary<int, string>();
         var decodedPinsByExportIndex = new Dictionary<int, PinData[]>();
@@ -314,7 +356,10 @@ internal sealed class GraphExtractorCore
         {
             int exportIndex = pair.Key;
             NodeExportInfo info = pair.Value;
-            GraphNode? node = TryDecodeNode(info, out PinData[] pinData);
+            string graphClassName = info.GraphExportIndex >= 0 && info.GraphExportIndex < _exportClassNames.Length
+                ? _exportClassNames[info.GraphExportIndex]
+                : "EdGraph";
+            GraphNode? node = TryDecodeNode(info, graphClassName, out PinData[] pinData);
             if (node == null) continue;
 
             exportIndexToNode[exportIndex] = node;
@@ -411,13 +456,16 @@ internal sealed class GraphExtractorCore
     private string DescribeUnsupportedReason(string[] classNames)
     {
         bool blueprintLike = false;
+        bool rigLike = false;
         foreach (string className in classNames)
         {
             if (className.Contains("Blueprint", StringComparison.OrdinalIgnoreCase))
-            {
                 blueprintLike = true;
-                break;
-            }
+
+            if (className.Contains("ControlRig", StringComparison.OrdinalIgnoreCase)
+                || className.Contains("RigVM", StringComparison.OrdinalIgnoreCase)
+                || className == "RigHierarchy")
+                rigLike = true;
         }
 
         if (blueprintLike)
@@ -425,13 +473,116 @@ internal sealed class GraphExtractorCore
             return "蓝图资产不包含 EdGraph 图数据（可能为 cooked 包；仅支持编辑器保存的 loose .uasset）";
         }
 
+        if (rigLike)
+        {
+            // ControlRig 的 RigVM 图不是 UEdGraph，本工具的图 diff 不覆盖；语义 diff 仍可用。
+            return "ControlRig / RigVM 资产不包含 EdGraph 图数据（图 diff 不覆盖 RigVM 图；语义 diff 仍可用）";
+        }
+
         return "资产不是蓝图（未找到 EdGraph/K2Node 图数据，如 DataTable/SkeletalMesh/StaticMesh/Texture）";
     }
 
+    /// <summary>
+    /// 图类名识别：EdGraph 家族（EdGraph/XXXEdGraph）之外，还覆盖 AnimGraph 模块的图类
+    /// （AnimationGraph / AnimationStateGraph / AnimationStateMachineGraph / AnimationTransitionGraph...）。
+    /// 动画图类名统一以 Animation 开头、Graph 结尾。
+    /// </summary>
     private static bool IsGraphClass(string className)
     {
+        if (className.Length == 0) return false;
         if (className == "EdGraph") return true;
-        return className.EndsWith("EdGraph", StringComparison.Ordinal);
+        if (className.EndsWith("EdGraph", StringComparison.Ordinal)) return true;
+        return IsAnimationGraphClass(className);
+    }
+
+    private static bool IsAnimationGraphClass(string className)
+    {
+        return className.Length > 0
+               && className.StartsWith("Animation", StringComparison.Ordinal)
+               && className.EndsWith("Graph", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 图节点类名识别（作为 Nodes 列表之外的后备规则）：
+    /// 蓝图节点 K2Node*/EdGraphNode；动画图节点 AnimGraphNode_* / AnimState*Node。
+    /// 节点内部子对象（如 AnimGraphNodeBinding_Base）不是图节点，显式排除。
+    /// </summary>
+    private static bool IsNodeClass(string className)
+    {
+        if (className.Length == 0) return false;
+        if (IsGraphClass(className)) return false;
+        if (className.StartsWith("K2Node", StringComparison.Ordinal)) return true;
+        if (className.Contains("EdGraphNode", StringComparison.Ordinal)) return true;
+        if (className.StartsWith("AnimGraphNode_", StringComparison.Ordinal))
+        {
+            return !className.Contains("Binding", StringComparison.Ordinal);
+        }
+
+        return className.StartsWith("AnimState", StringComparison.Ordinal)
+               && className.EndsWith("Node", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// 生成 doc 内唯一的图名：同名图（典型是 35 个都叫 "Transition" 的动画过渡图）用
+    /// 外层节点名限定（如 "Transition (AnimStateTransitionNode_0)"），保证图 diff 按 name 稳定匹配。
+    /// </summary>
+    private string UniqueGraphName(string baseName, Export graphExport, HashSet<string> usedNames)
+    {
+        string name = string.IsNullOrEmpty(baseName) ? "Graph" : baseName;
+        if (usedNames.Add(name)) return name;
+
+        string qualifier = ResolveOuterName(graphExport);
+        if (!string.IsNullOrEmpty(qualifier))
+        {
+            string qualified = name + " (" + qualifier + ")";
+            if (usedNames.Add(qualified))
+            {
+                _qualifiedDuplicateGraphNameCount++;
+                if (_qualifiedDuplicateGraphNameExample.Length == 0) _qualifiedDuplicateGraphNameExample = qualified;
+                return qualified;
+            }
+        }
+
+        int ordinal = 2;
+        string unique;
+        do
+        {
+            unique = name + "#" + ordinal.ToString(CultureInfo.InvariantCulture);
+            ordinal++;
+        }
+        while (!usedNames.Add(unique));
+
+        _qualifiedDuplicateGraphNameCount++;
+        if (_qualifiedDuplicateGraphNameExample.Length == 0) _qualifiedDuplicateGraphNameExample = unique;
+        return unique;
+    }
+
+    private string ResolveOuterName(Export export)
+    {
+        try
+        {
+            var outer = export.OuterIndex;
+            if (outer == null || outer.Index == 0 || !outer.IsExport()) return string.Empty;
+            var outerExport = outer.ToExport(_asset);
+            return SafeName(outerExport);
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+    }
+
+    private bool IsDirectChildOfGraph(Export export, int graphExportIndex)
+    {
+        try
+        {
+            var outer = export.OuterIndex;
+            return outer != null && outer.Index > 0 && outer.IsExport() && outer.Index - 1 == graphExportIndex;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     private int FindGraphAncestor(Export export)
@@ -479,7 +630,7 @@ internal sealed class GraphExtractorCore
     private string GetGraphGuid(Export graphExport)
     {
         if (graphExport is not NormalExport normalExport || normalExport.Data == null) return string.Empty;
-        Dictionary<string, object?> flattened = FlattenProperties(normalExport.Data);
+        Dictionary<string, object?> flattened = FlattenProperties(normalExport.Data, objectResolver: null);
         return ReadGuidProperty(flattened, "GraphGuid");
     }
 
@@ -496,6 +647,94 @@ internal sealed class GraphExtractorCore
         }
 
         return string.Empty;
+    }
+
+    /// <summary>把对象引用的 package index 解析为稳定可读路径（动画图节点的属性 diff 用）。</summary>
+    private string? ResolveObjectPathByIndex(int packageIndex)
+    {
+        if (packageIndex == 0) return string.Empty;
+        try
+        {
+            return _references.ResolvePath(packageIndex);
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>动画图 / 动画状态机节点的展示标题（display-only，不参与 diff 相等判定）。</summary>
+    private static string EnhanceTitle(
+        string title,
+        string className,
+        string exportName,
+        IReadOnlyDictionary<string, object?> properties)
+    {
+        if (!string.Equals(title, exportName, StringComparison.Ordinal)) return title;
+
+        if (className.StartsWith("AnimState", StringComparison.Ordinal))
+        {
+            if (className == "AnimStateEntryNode") return "Entry";
+            if (className == "AnimStateAliasNode")
+            {
+                return TryGetString(properties, "StateAliasName", out string aliasName) && aliasName.Length > 0
+                    ? "Alias: " + aliasName
+                    : "Alias";
+            }
+
+            if (TryGetString(properties, "BoundGraph", out string boundGraph))
+            {
+                string shortName = LastPathSegment(boundGraph);
+                if (className == "AnimStateNode") return "State: " + shortName;
+                if (className == "AnimStateTransitionNode") return "Transition";
+                if (shortName.Length > 0) return shortName;
+            }
+
+            return title;
+        }
+
+        if (!className.StartsWith("AnimGraphNode_", StringComparison.Ordinal)) return title;
+
+        foreach (string key in AnimTitleReferenceKeys)
+        {
+            if (!TryGetString(properties, key, out string path)) continue;
+            string shortName = LastPathSegment(path);
+            if (shortName.Length > 0) return shortName;
+        }
+
+        string suffix = className["AnimGraphNode_".Length..];
+        return suffix switch
+        {
+            "StateResult" => "State Result",
+            "TransitionResult" => "Transition Result",
+            "StateMachine" => "State Machine",
+            "Root" => "Root",
+            _ => suffix,
+        };
+    }
+
+    /// <summary>动画图节点标题优先引用的属性键（动画资产 / 状态机图）。</summary>
+    private static readonly string[] AnimTitleReferenceKeys =
+    {
+        "Node.Sequence",
+        "Node.BlendSpace",
+        "Node.SequenceAsset",
+        "EditorStateMachineGraph",
+    };
+
+    private static bool TryGetString(IReadOnlyDictionary<string, object?> properties, string key, out string value)
+    {
+        value = string.Empty;
+        if (!properties.TryGetValue(key, out object? raw) || raw is not string text) return false;
+        value = text;
+        return true;
+    }
+
+    private static string LastPathSegment(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return string.Empty;
+        int cut = path.LastIndexOfAny(new[] { '.', '/', '\\' });
+        return cut >= 0 && cut + 1 < path.Length ? path[(cut + 1)..] : path;
     }
 
     private List<int>? GetNodeListFromGraphExport(Export graphExport)
@@ -521,7 +760,7 @@ internal sealed class GraphExtractorCore
         return null;
     }
 
-    private GraphNode? TryDecodeNode(NodeExportInfo info, out PinData[] pinData)
+    private GraphNode? TryDecodeNode(NodeExportInfo info, string graphClassName, out PinData[] pinData)
     {
         pinData = Array.Empty<PinData>();
 
@@ -532,14 +771,19 @@ internal sealed class GraphExtractorCore
             return null;
         }
 
-        Dictionary<string, object?> properties = FlattenProperties(info.NormalExport.Data);
+        // 动画图节点的 tagged properties 里有大量对象引用（Sequence/BlendSpace/BoundGraph/...）。
+        // 跨版本重新保存会重编号导入/导出表，原始 package index 会产生大面积伪差异，
+        // 因此动画图节点统一解析为稳定可读路径；蓝图图保持原口径（不动既有契约/测试基线）。
+        bool resolveObjectReferences = IsAnimationGraphClass(graphClassName);
+        Func<int, string?>? objectResolver = resolveObjectReferences ? ResolveObjectPathByIndex : null;
+        Dictionary<string, object?> properties = FlattenProperties(info.NormalExport.Data, objectResolver);
         string nodeGuid = ReadGuidProperty(properties, "NodeGuid");
         var node = new GraphNode
         {
             ExportName = info.ExportName,
             ClassName = info.ClassName,
             NodeGuid = nodeGuid,
-            Title = GraphTitleHeuristics.BuildTitle(properties, info.ExportName),
+            Title = EnhanceTitle(GraphTitleHeuristics.BuildTitle(properties, info.ExportName), info.ClassName, info.ExportName, properties),
             Position = new GraphPosition
             {
                 X = GetIntProperty(properties, "NodePosX"),
@@ -589,13 +833,33 @@ internal sealed class GraphExtractorCore
             AddWarning(ParseStages.ParsePin, message);
         }
 
+        // 动画图节点过滤「不可见 + 未连线 + 无默认值」的编辑器占位 pin：
+        // 这类 pin（典型如 K2Node_PromotableOperator.ErrorTolerance）在不同保存环境里会被重建并换 GUID，
+        // 造成纯序列化伪差异；可见/已连线/带默认值的 pin 语义不受影响，蓝图图保持原口径。
+        var keptPins = new List<PinData>(decoded.Pins.Count);
         foreach (PinData pin in decoded.Pins)
         {
+            if (resolveObjectReferences && IsNonSemanticHiddenPin(pin)) continue;
+            keptPins.Add(pin);
             node.Pins.Add(ConvertPin(pin));
         }
 
-        pinData = decoded.Pins.ToArray();
+        pinData = keptPins.ToArray();
         return node;
+    }
+
+    /// <summary>
+    /// 动画图节点里「不可见 + 未连线 + 无默认值」的 pin 是编辑器内部占位，不携带图语义；
+    /// 仅用于过滤动画图的伪差异（蓝图图不调用，保持既有契约/基线不变）。
+    /// </summary>
+    private static bool IsNonSemanticHiddenPin(PinData pin)
+    {
+        return pin.IsHidden
+               && pin.LinkedTo.Count == 0
+               && pin.SubPins.Count == 0
+               && string.IsNullOrEmpty(pin.DefaultValue)
+               && string.IsNullOrEmpty(pin.AutogeneratedDefaultValue)
+               && pin.DefaultObjectIndex == 0;
     }
 
     private GraphPin ConvertPin(PinData pin)
@@ -759,12 +1023,14 @@ internal sealed class GraphExtractorCore
     // ---- tagged property 扁平化（确定性、只用 JSON 可序列化标量）----
 
     /// <summary>返回按 key（Ordinal）排序的扁平属性字典；用于 JSON 输出与属性 diff。</summary>
-    private static Dictionary<string, object?> FlattenProperties(IList<PropertyData>? properties)
+    /// <param name="properties">导出的 tagged properties。</param>
+    /// <param name="objectResolver">可选：把对象引用的 package index 解析为稳定路径（null 时保留原始 index 文本）。</param>
+    private static Dictionary<string, object?> FlattenProperties(IList<PropertyData>? properties, Func<int, string?>? objectResolver)
     {
         var sorted = new SortedDictionary<string, object?>(StringComparer.Ordinal);
         if (properties != null)
         {
-            FlattenInto(sorted, properties, string.Empty, 0);
+            FlattenInto(sorted, properties, string.Empty, 0, objectResolver);
         }
 
         var result = new Dictionary<string, object?>(sorted.Count, StringComparer.Ordinal);
@@ -776,7 +1042,7 @@ internal sealed class GraphExtractorCore
         return result;
     }
 
-    private static void FlattenInto(SortedDictionary<string, object?> output, IList<PropertyData>? properties, string prefix, int depth)
+    private static void FlattenInto(SortedDictionary<string, object?> output, IList<PropertyData>? properties, string prefix, int depth, Func<int, string?>? objectResolver)
     {
         if (properties == null || depth > MaxPropertyDepth) return;
         foreach (PropertyData property in properties)
@@ -792,7 +1058,7 @@ internal sealed class GraphExtractorCore
             object? value;
             try
             {
-                value = ConvertPropertyValue(property, depth);
+                value = ConvertPropertyValue(property, depth, objectResolver);
             }
             catch (Exception)
             {
@@ -801,7 +1067,7 @@ internal sealed class GraphExtractorCore
 
             if (value is IList<PropertyData> childProperties)
             {
-                FlattenInto(output, childProperties, prefix + name + ".", depth + 1);
+                FlattenInto(output, childProperties, prefix + name + ".", depth + 1, objectResolver);
             }
             else if (value is IDictionary<string, object?> nestedDictionary)
             {
@@ -817,7 +1083,7 @@ internal sealed class GraphExtractorCore
         }
     }
 
-    private static object? ConvertPropertyValue(PropertyData property, int depth)
+    private static object? ConvertPropertyValue(PropertyData property, int depth, Func<int, string?>? objectResolver)
     {
         switch (property)
         {
@@ -870,7 +1136,14 @@ internal sealed class GraphExtractorCore
                 return guidProperty.Value.ToString("D");
 
             case ObjectPropertyData objectProperty:
-                return objectProperty.Value == null ? string.Empty : objectProperty.Value.Index.ToString(CultureInfo.InvariantCulture);
+                if (objectProperty.Value == null) return string.Empty;
+                if (objectResolver != null)
+                {
+                    string resolved = objectResolver(objectProperty.Value.Index) ?? string.Empty;
+                    return resolved.Length == 0 ? string.Empty : resolved;
+                }
+
+                return objectProperty.Value.Index.ToString(CultureInfo.InvariantCulture);
 
             case SoftObjectPropertyData softObjectProperty:
                 return softObjectProperty.Value.ToString();
@@ -878,7 +1151,7 @@ internal sealed class GraphExtractorCore
             case StructPropertyData structProperty:
                 if (structProperty.Value == null) return null;
                 var nested = new SortedDictionary<string, object?>(StringComparer.Ordinal);
-                FlattenInto(nested, structProperty.Value, string.Empty, depth + 1);
+                FlattenInto(nested, structProperty.Value, string.Empty, depth + 1, objectResolver);
                 return nested;
 
             case ArrayPropertyData arrayProperty:
@@ -887,7 +1160,7 @@ internal sealed class GraphExtractorCore
                 foreach (PropertyData item in arrayProperty.Value)
                 {
                     if (item == null) continue;
-                    object? itemValue = ConvertPropertyValue(item, depth + 1);
+                    object? itemValue = ConvertPropertyValue(item, depth + 1, objectResolver);
                     list.Add(itemValue);
                 }
 
@@ -899,7 +1172,7 @@ internal sealed class GraphExtractorCore
                 foreach (var pair in mapProperty.Value)
                 {
                     string key = pair.Key?.ToString() ?? string.Empty;
-                    map[key] = ConvertPropertyValue(pair.Value, depth + 1);
+                    map[key] = ConvertPropertyValue(pair.Value, depth + 1, objectResolver);
                 }
 
                 return map;
@@ -945,8 +1218,8 @@ public static class BlueprintGraphExtractor
 
         options ??= new GraphExtractionOptions();
 
-        // 文件级解析：损坏/IO/不支持的引擎版本异常按契约向上抛。
-        var asset = new UAsset(assetPath, engineVersion);
+        // 文件级解析：损坏/IO/不支持的引擎版本异常按契约向上抛。统一走 AssetLoader（解析容错策略集中处）。
+        var asset = AssetLoader.Load(assetPath, engineVersion);
         var extractor = new GraphExtractorCore(
             asset,
             ResolveAssetPath(asset, assetPath),

@@ -10,6 +10,10 @@ public static class AssetExporterFactory
 {
     public static IAssetExporter Create(UAsset asset)
     {
+        // 动画蓝图优先：需要额外输出 StateMachines 语义节（动画状态机图 / 过渡连线）。
+        if (IsAnimBlueprint(asset))
+            return new AnimBlueprintExporter();
+
         // 优先检查主 Export 的类型
         if (asset.Exports.Count > 0)
         {
@@ -60,5 +64,39 @@ public static class AssetExporterFactory
             return new BlueprintExporter();
 
         return new GenericExporter();
+    }
+
+    /// <summary>资产里是否存在 UAnimBlueprint（AnimBlueprint）或动画蓝图生成类导出。</summary>
+    private static bool IsAnimBlueprint(UAsset asset)
+    {
+        if (asset.Exports == null) return false;
+
+        foreach (var export in asset.Exports)
+        {
+            if (export == null) continue;
+            string className = SafeClassName(asset, export);
+            if (className == "AnimBlueprint" || className == "AnimBlueprintGeneratedClass")
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string SafeClassName(UAsset asset, Export export)
+    {
+        try
+        {
+            if (export.ClassIndex == null) return string.Empty;
+            if (export.ClassIndex.IsImport())
+                return export.ClassIndex.ToImport(asset)?.ObjectName.ToString() ?? string.Empty;
+            if (export.ClassIndex.IsExport())
+                return export.ClassIndex.ToExport(asset)?.ObjectName.ToString() ?? string.Empty;
+        }
+        catch (Exception)
+        {
+            return string.Empty;
+        }
+
+        return string.Empty;
     }
 }

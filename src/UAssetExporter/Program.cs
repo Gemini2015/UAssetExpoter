@@ -10,6 +10,7 @@ using UAssetExporter.BlueprintGraph;
 using UAssetExporter.BlueprintGraph.Render;
 using UAssetExporter.Diff;
 using UAssetExporter.Exporters;
+using UAssetExporter.Parsing;
 
 const string usage = @"UAssetExporter - 将 UE .uasset 文件转换为可读格式，并对两个资产做语义化 diff
 
@@ -18,7 +19,7 @@ Usage:
   UAssetExporter export --asset=<path> --output=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
   UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
                       [--format=<format>] [--output=<path>] [--quiet] [--gui] [--tortoise]
-                      [--ignore=<glob>...] [--ignore-file=<path>] [--ignore-payloads]
+                      [--diff-mode=<mode>] [--ignore=<glob>...] [--ignore-file=<path>] [--ignore-payloads]
   UAssetExporter -h | --help
 
 Commands:
@@ -46,10 +47,21 @@ Options:
   --ignore=<glob>               diff 忽略规则 glob（仅作用于 YAML 语义 diff、不影响图 diff；可重复，* 段内任意字符、? 段内单字符）
   --ignore-file=<path>          diff 忽略规则文件（仅作用于 YAML 语义 diff；每行一条，# 开头为注释）
   --ignore-payloads             diff 忽略所有二进制载荷兜底差异（仅作用于 YAML 语义 diff）
+  --diff-mode=<mode>            diff 语义差异展示模式: concise|full [default: concise]
+                                concise=隐藏 UE 序列化机制噪声（imports 索引漂移 / PathSegment 簿记 /
+                                二进制兜底 hash / 存档派生元信息），只展示用户语义差异；
+                                full=全量展示（历史行为）。只影响报告展示，不影响退出码：
+                                两种模式下只要存在任一原始差异，退出码同为 1。
 
 Parser watchdog（仅 export/diff 解析阶段启用；--help/setup 不启用）:
   UASSET_EXPORTER_TIMEOUT_SECONDS  解析超时秒数（默认 600；大资产可提高）
   UASSET_EXPORTER_MAX_MEMORY_MB    解析内存上限 MB（默认 max(4096, 70% 可用内存)；大资产可提高）
+
+安全解析（Parsing/ 两阶段逐导出，ControlRig 等病态资产保护）:
+  UASSET_EXPORTER_PARSE_GC_INTERVAL    每多少个导出检查一次托管堆（默认 32）
+  UASSET_EXPORTER_PARSE_SOFT_LIMIT_MB  托管堆软上限 MB（默认 1536，超过先强制 GC）
+  UASSET_EXPORTER_PARSE_HARD_LIMIT_MB  托管堆硬上限 MB（默认 3072，仍超过则中止剩余导出的语义解析并保留原始字节）
+  UASSET_EXPORTER_RAW_ONLY_CLASSES     追加只按原始字节处理的导出类名（逗号分隔，如 RigVM 未知子类）
 ";
 
 IDictionary<string, ValueObject> arguments;
@@ -323,10 +335,18 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
         BlueprintDetail = ParseBlueprintDetail(blueprintDetail),
     };
 
+    // --diff-mode：语义差异展示模式（默认 concise；只影响报告展示，不影响退出码/差异存在性口径）。
+    var diffModeText = GetString(arguments, "--diff-mode") ?? "concise";
+    if (!DiffModeNames.TryParse(diffModeText, out var diffMode))
+    {
+        Console.Error.WriteLine($"错误: 不支持的 --diff-mode \"{diffModeText}\"，支持: concise|full。");
+        return 2;
+    }
+
     // --tortoise：TortoiseSVN/TortoiseGit 集成入口。资产解析/报告生成级异常在此内部兜底（写 diff-error.txt 后 exit 0），
     // 参数错误（文件缺失、非法 --blueprint-detail/--engine-version、忽略规则文件缺失等）仍在上方按 exit 2 返回。
     if (tortoise)
-        return RunTortoiseDiff(basePath, minePath, ueVersion, exportOptions, ignorePatterns, ignorePayloads);
+        return RunTortoiseDiff(basePath, minePath, ueVersion, exportOptions, ignorePatterns, ignorePayloads, diffMode);
 
     Dictionary<string, object?> baseRoot;
     // 解析阶段看门狗：每个文件单独计时，超时/内存超限时直接 stderr 报错并 exit 2。
@@ -363,13 +383,13 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
     try
     {
         // GUI 模式只写原始 YAML 交给外部工具，忽略规则不参与；此时按无忽略规则统计退出码。
-        report = reportMode
-            ? DiffEngine.Compare(baseRoot, mineRoot, new DiffOptions
-            {
-                IgnorePatterns = ignorePatterns,
-                IgnorePayloads = ignorePayloads,
-            })
-            : DiffEngine.Compare(baseRoot, mineRoot);
+        // --diff-mode 只影响报告模式与 GUI 降级文本的展示；差异存在性/退出码始终按全量口径。
+        report = DiffEngine.Compare(baseRoot, mineRoot, new DiffOptions
+        {
+            IgnorePatterns = reportMode ? ignorePatterns : Array.Empty<string>(),
+            IgnorePayloads = reportMode && ignorePayloads,
+            Mode = diffMode,
+        });
     }
     catch (Exception exception)
     {
@@ -668,7 +688,8 @@ static int RunTortoiseDiff(
     EngineVersion ueVersion,
     ExportOptions exportOptions,
     IReadOnlyList<string> ignorePatterns,
-    bool ignorePayloads)
+    bool ignorePayloads,
+    DiffMode diffMode)
 {
     var reportDirectory = GetTortoiseReportDirectory(basePath, minePath);
     var reportPath = Path.Combine(reportDirectory, "diff.html");
@@ -685,10 +706,12 @@ static int RunTortoiseDiff(
             mineRoot = ExportAsset(minePath, ueVersion, exportOptions);
 
         // --tortoise 属报告模式：与 --format=html 一致地应用 --ignore 规则（Tortoise 不会传这些参数，手工场景可选）。
+        // --diff-mode 决定 HTML 报告的默认展示模式（报告内仍内嵌全量数据，前端可一键切换）。
         var report = DiffEngine.Compare(baseRoot, mineRoot, new DiffOptions
         {
             IgnorePatterns = ignorePatterns,
             IgnorePayloads = ignorePayloads,
+            Mode = diffMode,
         });
 
         html = BuildHtmlReportContent(report, basePath, minePath, ueVersion).Html;
@@ -800,7 +823,8 @@ static void OpenWithDefaultBrowser(string filePath)
 
 static Dictionary<string, object?> ExportAsset(string assetPath, EngineVersion ueVersion, ExportOptions options)
 {
-    var asset = new UAsset(assetPath, ueVersion);
+    // 统一加载入口：解析隔离/容错策略集中在 Parsing/AssetLoader（ControlRig 等病态资产）。
+    var asset = AssetLoader.Load(assetPath, ueVersion);
     var exporter = AssetExporterFactory.Create(asset);
     return exporter.Export(asset, options);
 }

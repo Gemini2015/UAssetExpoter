@@ -8,10 +8,25 @@ namespace UAssetExporter.Diff;
 /// <summary>
 /// 差异报告格式化：console / text / markdown / json。
 /// console 与 text 内容相同（均不含 ANSI 颜色控制符），便于 CI 与管道使用。
+/// <para>
+/// 输出随 <see cref="DiffReport.Mode"/> 适配：精简模式（默认）只列
+/// <see cref="DiffReport.ConciseChanges"/> 并给出被隐藏的噪声计数；完整模式列出全量
+/// <see cref="DiffReport.Changes"/>（历史行为）。两种模式下 <see cref="DiffReport.HasChanges"/> 与
+/// CLI 退出码口径完全一致（原始全量差异）。
+/// </para>
 /// </summary>
 public static class DiffFormatters
 {
     private static readonly string[] SupportedFormats = { "console", "text", "markdown", "json" };
+
+    /// <summary>精简模式说明里的分类顺序（固定输出，便于测试/阅读）。</summary>
+    private static readonly DiffCategory[] HiddenCategoryOrder =
+    {
+        DiffCategory.Imports,
+        DiffCategory.Serialization,
+        DiffCategory.BinaryFallback,
+        DiffCategory.DerivedSaveMetadata,
+    };
 
     /// <summary>
     /// 按格式渲染报告。
@@ -91,7 +106,12 @@ public static class DiffFormatters
         return Format(name, report, "markdown", basePath, minePath);
     }
 
-    /// <summary>json 格式（System.Text.Json；结构见契约 B）。</summary>
+    /// <summary>
+    /// json 格式（System.Text.Json；结构见契约 B）。在既有字段基础上追加：
+    /// <c>diffMode</c>、<c>categories</c>（按 <see cref="DiffCategory"/> 的全量分类计数）、
+    /// <c>counts.full</c> / <c>counts.concise</c>（两种模式计数）、<c>hidden</c>（精简模式隐藏计数）；
+    /// <c>changes</c> 为当前模式的展示列表（每条带 <c>category</c> / <c>noise</c>）。
+    /// </summary>
     public static string FormatJson(
         DiffReport report,
         string? name = null,
@@ -133,12 +153,55 @@ public static class DiffFormatters
         return report.MaxValueLength > 0 ? report.MaxValueLength : 160;
     }
 
+    private static bool IsConcise(DiffReport report) => report.Mode == DiffMode.Concise;
+
+    /// <summary>精简模式下被隐藏的条目按分类计数（固定分类顺序）。</summary>
+    private static Dictionary<DiffCategory, int> CountHiddenByCategory(DiffReport report)
+    {
+        var counts = new Dictionary<DiffCategory, int>();
+        foreach (var entry in report.HiddenChanges)
+            counts[entry.Category] = counts.TryGetValue(entry.Category, out var count) ? count + 1 : 1;
+        return counts;
+    }
+
+    private static (int Imports, int Serialization, int BinaryFallback, int Derived, int Total) HiddenBreakdown(
+        DiffReport report)
+    {
+        var counts = CountHiddenByCategory(report);
+        static int Get(Dictionary<DiffCategory, int> source, DiffCategory category)
+            => source.TryGetValue(category, out var count) ? count : 0;
+
+        return (
+            Get(counts, DiffCategory.Imports),
+            Get(counts, DiffCategory.Serialization),
+            Get(counts, DiffCategory.BinaryFallback),
+            Get(counts, DiffCategory.DerivedSaveMetadata),
+            report.HiddenCount);
+    }
+
+    private static string BuildHiddenNote(DiffReport report)
+    {
+        var hidden = HiddenBreakdown(report);
+        var parts = new List<string>(4);
+        if (hidden.Imports > 0)
+            parts.Add($"imports 索引漂移 {hidden.Imports} 条");
+        if (hidden.Serialization > 0)
+            parts.Add($"序列化簿记 {hidden.Serialization} 条");
+        if (hidden.BinaryFallback > 0)
+            parts.Add($"二进制兜底 {hidden.BinaryFallback} 条");
+        if (hidden.Derived > 0)
+            parts.Add($"存档元信息 {hidden.Derived} 条");
+        var breakdown = parts.Count > 0 ? "（" + string.Join("、", parts) + "）" : string.Empty;
+        return $"精简模式：已隐藏 {hidden.Total} 条 UE 序列化机制差异{breakdown}；使用 --diff-mode=full 查看完整列表。";
+    }
+
     private static string BuildPlainText(DiffReport report, string? name, string? basePath, string? minePath)
     {
         if (!report.HasChanges)
             return "No differences.\n";
 
         var maxLength = EffectiveMaxValueLength(report);
+        var displayed = report.DisplayChanges;
         var builder = new StringBuilder();
         builder.Append("UAsset Diff");
         if (name is not null)
@@ -151,10 +214,20 @@ public static class DiffFormatters
             builder.Append("  Mine: ").Append(minePath).Append('\n');
 
         builder.Append('\n');
-        AppendPlainSection(builder, "+", "Added", ChangeKind.Added, report, maxLength);
-        AppendPlainSection(builder, "-", "Removed", ChangeKind.Removed, report, maxLength);
-        AppendPlainSection(builder, "~", "Changed", ChangeKind.Changed, report, maxLength);
-        AppendPlainBinarySection(builder, report);
+
+        if (IsConcise(report) && report.HiddenCount > 0)
+            builder.Append("# ").Append(BuildHiddenNote(report)).Append("\n\n");
+
+        AppendPlainSection(builder, "+", "Added", ChangeKind.Added, displayed, maxLength);
+        AppendPlainSection(builder, "-", "Removed", ChangeKind.Removed, displayed, maxLength);
+        AppendPlainSection(builder, "~", "Changed", ChangeKind.Changed, displayed, maxLength);
+        AppendPlainBinarySection(builder, displayed);
+
+        if (IsConcise(report) && displayed.Count == 0)
+        {
+            builder.Append("（精简模式：没有需要展示的用户语义差异；全部差异均为 UE 序列化机制噪声，")
+                .Append("切换 --diff-mode=full 可查看。）\n\n");
+        }
 
         if (report.Ignored.Count > 0)
         {
@@ -187,11 +260,11 @@ public static class DiffFormatters
         string symbol,
         string title,
         ChangeKind kind,
-        DiffReport report,
+        IReadOnlyList<DiffEntry> changes,
         int maxLength)
     {
         var count = 0;
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (entry.Kind == kind && !entry.IsBinary)
                 count++;
@@ -201,7 +274,7 @@ public static class DiffFormatters
             return;
 
         builder.Append(symbol).Append(' ').Append(title).Append(" (").Append(count).Append(")\n");
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (entry.Kind != kind || entry.IsBinary)
                 continue;
@@ -215,12 +288,12 @@ public static class DiffFormatters
     }
 
     /// <summary>二进制载荷兜底变更单独分组：只列前 <see cref="MaxListedBinaryChanges"/> 条，避免淹没语义差异。</summary>
-    private static void AppendPlainBinarySection(StringBuilder builder, DiffReport report)
+    private static void AppendPlainBinarySection(StringBuilder builder, IReadOnlyList<DiffEntry> changes)
     {
         const int maxListedBinaryChanges = 10;
 
         var count = 0;
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (entry.IsBinary)
                 count++;
@@ -231,7 +304,7 @@ public static class DiffFormatters
 
         builder.Append("* Binary payload changes (").Append(count).Append(")\n");
         var listed = 0;
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (!entry.IsBinary)
                 continue;
@@ -247,7 +320,7 @@ public static class DiffFormatters
         {
             builder.Append("  +")
                 .Append((count - listed).ToString(CultureInfo.InvariantCulture))
-                .Append(" more (use --format=json or --ignore-payloads)\n");
+                .Append(" more (use --format=json to see all)\n");
         }
 
         builder.Append('\n');
@@ -273,13 +346,22 @@ public static class DiffFormatters
 
     private static void AppendSummaryLine(StringBuilder builder, DiffReport report)
     {
-        var summary = report.Summary;
+        var summary = report.DisplaySummary;
         builder.Append("Summary: ")
             .Append(summary.Changed.ToString(CultureInfo.InvariantCulture)).Append(" changed, ")
             .Append(summary.Added.ToString(CultureInfo.InvariantCulture)).Append(" added, ")
             .Append(summary.Removed.ToString(CultureInfo.InvariantCulture)).Append(" removed, ")
             .Append(summary.BinaryChanged.ToString(CultureInfo.InvariantCulture)).Append(" binary, ")
-            .Append(summary.Ignored.ToString(CultureInfo.InvariantCulture)).Append(" ignored\n");
+            .Append(summary.Ignored.ToString(CultureInfo.InvariantCulture)).Append(" ignored");
+        if (IsConcise(report))
+        {
+            builder.Append("（").Append(DiffModeNames.ToName(report.Mode)).Append(" 模式");
+            if (report.HiddenCount > 0)
+                builder.Append("，隐藏 ").Append(report.HiddenCount.ToString(CultureInfo.InvariantCulture)).Append(" 条");
+            builder.Append("）");
+        }
+
+        builder.Append('\n');
     }
 
     private static string BuildMarkdown(DiffReport report, string? name, string? basePath, string? minePath)
@@ -288,6 +370,7 @@ public static class DiffFormatters
             return "No differences.\n";
 
         var maxLength = EffectiveMaxValueLength(report);
+        var displayed = report.DisplayChanges;
         var builder = new StringBuilder();
         builder.Append("# UAsset Diff\n\n");
 
@@ -298,18 +381,27 @@ public static class DiffFormatters
         if (minePath is not null)
             builder.Append("**Mine:** `").Append(minePath).Append("`\n\n");
 
-        AppendMarkdownSection(builder, "Added", ChangeKind.Added, report, maxLength);
-        AppendMarkdownSection(builder, "Removed", ChangeKind.Removed, report, maxLength);
-        AppendMarkdownSection(builder, "Changed", ChangeKind.Changed, report, maxLength);
-        AppendMarkdownBinarySection(builder, report);
+        if (IsConcise(report) && report.HiddenCount > 0)
+            builder.Append("> ").Append(BuildHiddenNote(report)).Append("\n\n");
 
-        var summary = report.Summary;
+        AppendMarkdownSection(builder, "Added", ChangeKind.Added, displayed, maxLength);
+        AppendMarkdownSection(builder, "Removed", ChangeKind.Removed, displayed, maxLength);
+        AppendMarkdownSection(builder, "Changed", ChangeKind.Changed, displayed, maxLength);
+        AppendMarkdownBinarySection(builder, displayed);
+
+        if (IsConcise(report) && displayed.Count == 0)
+            builder.Append("（精简模式：没有需要展示的用户语义差异；全部差异均为 UE 序列化机制噪声。）\n\n");
+
+        var summary = report.DisplaySummary;
         builder.Append("**Summary:** ")
             .Append(summary.Changed.ToString(CultureInfo.InvariantCulture)).Append(" changed, ")
             .Append(summary.Added.ToString(CultureInfo.InvariantCulture)).Append(" added, ")
             .Append(summary.Removed.ToString(CultureInfo.InvariantCulture)).Append(" removed, ")
             .Append(summary.BinaryChanged.ToString(CultureInfo.InvariantCulture)).Append(" binary, ")
-            .Append(summary.Ignored.ToString(CultureInfo.InvariantCulture)).Append(" ignored\n");
+            .Append(summary.Ignored.ToString(CultureInfo.InvariantCulture)).Append(" ignored");
+        if (IsConcise(report))
+            builder.Append("（").Append(DiffModeNames.ToName(report.Mode)).Append(" 模式）");
+        builder.Append('\n');
         return builder.ToString();
     }
 
@@ -317,11 +409,11 @@ public static class DiffFormatters
         StringBuilder builder,
         string title,
         ChangeKind kind,
-        DiffReport report,
+        IReadOnlyList<DiffEntry> changes,
         int maxLength)
     {
         var count = 0;
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (entry.Kind == kind && !entry.IsBinary)
                 count++;
@@ -332,7 +424,7 @@ public static class DiffFormatters
 
         builder.Append("## ").Append(title).Append(" (").Append(count).Append(")\n\n");
         builder.Append("```text\n");
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (entry.Kind != kind || entry.IsBinary)
                 continue;
@@ -346,12 +438,12 @@ public static class DiffFormatters
     }
 
     /// <summary>markdown 的二进制载荷变更分组（前 10 条 + 提示）。</summary>
-    private static void AppendMarkdownBinarySection(StringBuilder builder, DiffReport report)
+    private static void AppendMarkdownBinarySection(StringBuilder builder, IReadOnlyList<DiffEntry> changes)
     {
         const int maxListedBinaryChanges = 10;
 
         var count = 0;
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (entry.IsBinary)
                 count++;
@@ -363,7 +455,7 @@ public static class DiffFormatters
         builder.Append("## Binary payload changes (").Append(count).Append(")\n\n");
         builder.Append("```text\n");
         var listed = 0;
-        foreach (var entry in report.Changes)
+        foreach (var entry in changes)
         {
             if (!entry.IsBinary)
                 continue;
@@ -381,7 +473,7 @@ public static class DiffFormatters
         {
             builder.Append("+")
                 .Append((count - listed).ToString(CultureInfo.InvariantCulture))
-                .Append(" more (use --format=json or --ignore-payloads)\n\n");
+                .Append(" more (use --format=json to see all)\n\n");
         }
     }
 
@@ -399,6 +491,7 @@ public static class DiffFormatters
             writer.WriteStartObject();
             writer.WriteString("base", basePath ?? string.Empty);
             writer.WriteString("mine", minePath ?? string.Empty);
+            writer.WriteString("diffMode", DiffModeNames.ToName(report.Mode));
             writer.WriteBoolean("hasChanges", report.HasChanges);
 
             writer.WriteStartObject("summary");
@@ -409,8 +502,38 @@ public static class DiffFormatters
             writer.WriteNumber("binaryChanged", report.Summary.BinaryChanged);
             writer.WriteEndObject();
 
+            // 分类计数（全量口径）：JSON 消费方无需再自行分类。
+            writer.WriteStartObject("categories");
+            foreach (var category in new[]
+                     {
+                         DiffCategory.Semantic, DiffCategory.Imports, DiffCategory.Serialization,
+                         DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                     })
+            {
+                writer.WriteNumber(
+                    DiffCategoryNames.ToJsonName(category),
+                    report.CategoryCounts.TryGetValue(category, out var count) ? count : 0);
+            }
+
+            writer.WriteEndObject();
+
+            // 两种模式的计数（退出码/差异存在性始终按全量口径）。
+            writer.WriteStartObject("counts");
+            WriteModeCounts(writer, "full", report.Summary);
+            WriteModeCounts(writer, "concise", report.ConciseSummary);
+            writer.WriteEndObject();
+
+            var hidden = HiddenBreakdown(report);
+            writer.WriteStartObject("hidden");
+            writer.WriteNumber("total", hidden.Total);
+            writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.Imports), hidden.Imports);
+            writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.Serialization), hidden.Serialization);
+            writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.BinaryFallback), hidden.BinaryFallback);
+            writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.DerivedSaveMetadata), hidden.Derived);
+            writer.WriteEndObject();
+
             writer.WriteStartArray("changes");
-            foreach (var entry in report.Changes)
+            foreach (var entry in report.DisplayChanges)
                 WriteJsonEntry(writer, entry, maxLength);
             writer.WriteEndArray();
 
@@ -425,11 +548,23 @@ public static class DiffFormatters
         return Encoding.UTF8.GetString(stream.ToArray());
     }
 
+    private static void WriteModeCounts(Utf8JsonWriter writer, string propertyName, DiffSummary summary)
+    {
+        writer.WriteStartObject(propertyName);
+        writer.WriteNumber("changed", summary.Changed);
+        writer.WriteNumber("added", summary.Added);
+        writer.WriteNumber("removed", summary.Removed);
+        writer.WriteNumber("binary", summary.BinaryChanged);
+        writer.WriteEndObject();
+    }
+
     private static void WriteJsonEntry(Utf8JsonWriter writer, DiffEntry entry, int maxLength)
     {
         writer.WriteStartObject();
         writer.WriteString("path", entry.Path);
         writer.WriteString("kind", entry.Kind.ToString());
+        writer.WriteString("category", DiffCategoryNames.ToJsonName(entry.Category));
+        writer.WriteBoolean("noise", entry.HiddenInConcise);
         writer.WritePropertyName("base");
         DiffText.WriteJsonValue(writer, entry.BaseValue, maxLength);
         writer.WritePropertyName("mine");

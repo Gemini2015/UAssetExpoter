@@ -23,6 +23,10 @@
       <button class="tab" role="tab" data-tab="level3" aria-selected="false" title="快捷键 4"><span class="tab-key">4</span>Node Graph<span class="tab-tag">档 3</span></button>
     </nav>
     <div class="topbar-right">
+      <div class="seg diff-mode" id="diffModeToggle" role="group" aria-label="语义 diff 显示模式（精简 / 完整）">
+        <button class="seg-btn active" type="button" data-diff-mode="concise" aria-pressed="true" title="精简模式（默认）：隐藏 UE 序列化机制噪声">精简</button>
+        <button class="seg-btn" type="button" data-diff-mode="full" aria-pressed="false" title="完整模式：展示全量语义差异">完整</button>
+      </div>
       <div id="statChips" class="stat-chips" aria-live="polite"></div>
       <button id="infoBtn" class="ghost-btn" type="button" aria-expanded="false">说明 / 局限</button>
     </div>
@@ -45,9 +49,13 @@
         <div class="chips" id="semChips" role="group" aria-label="语义差异分类"></div>
         <label class="check"><input type="checkbox" id="hideBinary"> 仅非二进制</label>
         <span class="toolbar-note" id="semNote"></span>
-        <span class="sr-only">完整语义差异列表：支持关键字搜索、类别过滤 chips、复制路径按钮与可折叠分组；全部条目可浏览不截断。</span>
+        <span class="sr-only">语义差异左右两栏对照：左为基准（base），右为对比（mine）；行按对象/段落对齐分组，新增仅右栏、删除仅左栏、变更两栏同步展示并高亮值内差异；两栏同步滚动。支持关键字搜索、类别过滤、复制路径与可折叠分组，顶部可切换精简 / 完整模式。</span>
       </div>
-      <div id="semList" class="sem-list"></div>
+      <div class="mode-note" id="semModeNote" role="status"></div>
+      <div class="dl-shell">
+        <div class="dl-thead" id="semDlHead"></div>
+        <div id="semList" class="sem-list"></div>
+      </div>
     </section>
 
     <section id="viewLevel2" class="view hidden" data-view="level2" role="tabpanel">

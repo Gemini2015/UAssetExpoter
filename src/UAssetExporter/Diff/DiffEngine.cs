@@ -23,6 +23,7 @@ public static class DiffEngine
         ArgumentNullException.ThrowIfNull(mineRoot);
 
         options ??= new DiffOptions();
+        var rules = options.Rules ?? ConciseDiffRules.Default;
         var ignorePatterns = options.IgnorePatterns ?? Array.Empty<string>();
 
         var collector = new Collector();
@@ -30,8 +31,10 @@ public static class DiffEngine
 
         var changes = new List<DiffEntry>(collector.Entries.Count);
         var ignored = new List<DiffEntry>();
-        foreach (var entry in collector.Entries)
+        foreach (var rawEntry in collector.Entries)
         {
+            // 先分类（category / 精简可见性），再应用忽略规则；忽略判定不感知分类（保持既有语义）。
+            var entry = DiffClassification.Classify(rawEntry, rules);
             if (IsIgnored(entry, options.IgnorePayloads, ignorePatterns))
                 ignored.Add(entry);
             else
@@ -41,7 +44,160 @@ public static class DiffEngine
         SortByPath(changes);
         SortByPath(ignored);
 
-        return new DiffReport(changes, ignored, BuildSummary(changes, ignored), options.MaxValueLength);
+        // 精简投影：普通语义差异 + imports 按值集合比较合成的人类可读新增/删除条目。
+        // 完整模式仍使用 Changes（既有行为全量展示）；投影始终计算，供 JSON / HTML 同时携带两种模式。
+        var conciseChanges = BuildConciseChanges(changes, baseRoot, mineRoot, rules, ignorePatterns);
+        var conciseSummary = DiffSummaryBuilder.Build(conciseChanges, ignored);
+
+        return new DiffReport(
+            changes,
+            ignored,
+            DiffSummaryBuilder.Build(changes, ignored),
+            options.MaxValueLength,
+            options.Mode,
+            conciseChanges,
+            conciseSummary);
+    }
+
+    /// <summary>
+    /// 构造精简模式展示列表：过滤 <see cref="DiffEntry.HiddenInConcise"/>，并把 imports 表的下标漂移
+    /// 替换为按值集合比较得到的新增 / 删除 import 条目（路径形如 <c>Imports[+ /Script/Engine]</c>，
+    /// 只列真正新增 / 删除的 import 值，人类可读且与顺序无关）。
+    /// </summary>
+    private static List<DiffEntry> BuildConciseChanges(
+        List<DiffEntry> changes,
+        IReadOnlyDictionary<string, object?> baseRoot,
+        IReadOnlyDictionary<string, object?> mineRoot,
+        ConciseDiffRules rules,
+        IReadOnlyList<string> ignorePatterns)
+    {
+        var concise = new List<DiffEntry>(changes.Count);
+        foreach (var entry in changes)
+        {
+            if (!entry.HiddenInConcise)
+                concise.Add(entry);
+        }
+
+        if (rules.SetCompareImports)
+            AppendImportSetChanges(concise, baseRoot, mineRoot, rules, ignorePatterns);
+
+        SortByPath(concise);
+        return concise;
+    }
+
+    /// <summary>按值集合比较 Imports 表：新增值 → Added、删除值 → Removed（值集合相同则无条目）。</summary>
+    private static void AppendImportSetChanges(
+        List<DiffEntry> concise,
+        IReadOnlyDictionary<string, object?> baseRoot,
+        IReadOnlyDictionary<string, object?> mineRoot,
+        ConciseDiffRules rules,
+        IReadOnlyList<string> ignorePatterns)
+    {
+        var importKey = FindImportKey(baseRoot, mineRoot, rules);
+        if (importKey is null)
+            return;
+
+        var baseImports = ExtractStringValues(baseRoot, importKey);
+        var mineImports = ExtractStringValues(mineRoot, importKey);
+        if (baseImports.Count == 0 && mineImports.Count == 0)
+            return;
+
+        var baseSet = new HashSet<string>(baseImports, StringComparer.Ordinal);
+        var mineSet = new HashSet<string>(mineImports, StringComparer.Ordinal);
+
+        var addedSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in mineImports)
+        {
+            if (baseSet.Contains(value) || !addedSeen.Add(value))
+                continue;
+            AddImportChange(concise, importKey, ChangeKind.Added, value, ignorePatterns);
+        }
+
+        var removedSeen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in baseImports)
+        {
+            if (mineSet.Contains(value) || !removedSeen.Add(value))
+                continue;
+            AddImportChange(concise, importKey, ChangeKind.Removed, value, ignorePatterns);
+        }
+    }
+
+    private static void AddImportChange(
+        List<DiffEntry> concise,
+        string importKey,
+        ChangeKind kind,
+        string value,
+        IReadOnlyList<string> ignorePatterns)
+    {
+        var path = importKey + "[" + (kind == ChangeKind.Added ? "+ " : "- ") + EscapeImportToken(value) + "]";
+        if (GlobMatcher.IsIgnored(path, ignorePatterns))
+            return;
+
+        var entry = kind == ChangeKind.Added
+            ? new DiffEntry(path, ChangeKind.Added, null, value, IsBinary: false)
+            : new DiffEntry(path, ChangeKind.Removed, value, null, IsBinary: false);
+        concise.Add(entry with { Category = DiffCategory.Imports });
+    }
+
+    /// <summary>import 值中的路径分隔符等保持原样，仅转义会破坏路径语法的字符。</summary>
+    private static string EscapeImportToken(string value)
+    {
+        if (value.IndexOfAny(new[] { '\\', ']', '"', '\r', '\n', '\t' }) < 0)
+            return value;
+
+        var builder = new System.Text.StringBuilder(value.Length + 8);
+        foreach (var character in value)
+        {
+            switch (character)
+            {
+                case '\\': builder.Append("\\\\"); break;
+                case ']': builder.Append("\\]"); break;
+                case '"': builder.Append("\\\""); break;
+                case '\r': builder.Append("\\r"); break;
+                case '\n': builder.Append("\\n"); break;
+                case '\t': builder.Append("\\t"); break;
+                default: builder.Append(character); break;
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>找到两侧任一（或全部）存在的 Imports 键名；优先规则中靠前的键。</summary>
+    private static string? FindImportKey(
+        IReadOnlyDictionary<string, object?> baseRoot,
+        IReadOnlyDictionary<string, object?> mineRoot,
+        ConciseDiffRules rules)
+    {
+        foreach (var key in rules.ImportsKeys)
+        {
+            if (baseRoot.ContainsKey(key) || mineRoot.ContainsKey(key))
+                return key;
+        }
+
+        return null;
+    }
+
+    /// <summary>取根下 Imports 列表中的标量值（去空、保序、去重由调用方处理）。</summary>
+    private static List<string> ExtractStringValues(
+        IReadOnlyDictionary<string, object?> root,
+        string key)
+    {
+        var values = new List<string>();
+        if (!root.TryGetValue(key, out var value) || !DiffValues.TryGetList(value, out var list))
+            return values;
+
+        foreach (var item in list)
+        {
+            if (item is null || DiffValues.TryGetDictionary(item, out _) || DiffValues.TryGetList(item, out _))
+                continue;
+
+            var text = DiffValues.ScalarText(item);
+            if (text.Length > 0)
+                values.Add(text);
+        }
+
+        return values;
     }
 
     private static bool IsIgnored(DiffEntry entry, bool ignorePayloads, IReadOnlyList<string> patterns)
@@ -59,42 +215,6 @@ public static class DiffEngine
             var byPath = string.CompareOrdinal(left.Path, right.Path);
             return byPath != 0 ? byPath : left.Kind.CompareTo(right.Kind);
         });
-    }
-
-    private static DiffSummary BuildSummary(List<DiffEntry> changes, List<DiffEntry> ignored)
-    {
-        var changed = 0;
-        var added = 0;
-        var removed = 0;
-        var binaryChanged = 0;
-        var sections = new SortedDictionary<string, int>(StringComparer.Ordinal);
-
-        foreach (var entry in changes)
-        {
-            switch (entry.Kind)
-            {
-                case ChangeKind.Added: added++; break;
-                case ChangeKind.Removed: removed++; break;
-                default: changed++; break;
-            }
-
-            if (entry.IsBinary)
-                binaryChanged++;
-
-            var section = DiffPath.TopLevelSection(entry.Path);
-            if (section.Length > 0)
-                sections[section] = sections.TryGetValue(section, out var count) ? count + 1 : 1;
-        }
-
-        return new DiffSummary
-        {
-            Changed = changed,
-            Added = added,
-            Removed = removed,
-            Ignored = ignored.Count,
-            BinaryChanged = binaryChanged,
-            Sections = sections,
-        };
     }
 
     /// <summary>列表元素的身份键：Owner+Name &gt; Name &gt; Class（按出现顺序配对，允许重复）。</summary>
@@ -186,8 +306,8 @@ public static class DiffEngine
 
             foreach (var key in keys)
             {
-                var baseIndexes = baseGroups.TryGetValue(key, out var baseGroup) ? baseGroup : EmptyGroup;
-                var mineIndexes = mineGroups.TryGetValue(key, out var mineGroup) ? mineGroup : EmptyGroup;
+                IReadOnlyList<int> baseIndexes = baseGroups.TryGetValue(key, out var baseGroup) ? baseGroup : EmptyGroup;
+                IReadOnlyList<int> mineIndexes = mineGroups.TryGetValue(key, out var mineGroup) ? mineGroup : EmptyGroup;
 
                 var commonLength = Math.Min(baseIndexes.Count, mineIndexes.Count);
                 for (var i = 0; i < commonLength; i++)
@@ -343,7 +463,8 @@ public static class DiffEngine
             Entries.Add(new DiffEntry(path, kind, baseValue, mineValue, DiffPath.IsBinaryPath(path)));
         }
 
-        private static readonly List<int> EmptyGroup = new();
+        /// <summary>空分组哨兵：只读，不可变（避免共享可变静态集合被误改）。</summary>
+        private static readonly IReadOnlyList<int> EmptyGroup = Array.Empty<int>();
 
         private static Dictionary<string, List<int>> GroupByIdentity(List<ElementIdentity> identities)
         {

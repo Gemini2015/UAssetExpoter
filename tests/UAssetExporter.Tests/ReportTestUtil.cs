@@ -63,7 +63,8 @@ internal static class ReportTestUtil
 
     /// <summary>
     /// 断言交互 DOM 标记存在：上一处/下一处、聚焦变更、节点搜索、语义搜索/过滤、
-    /// 复制路径、说明/局限入口与键盘提示（契约 §2.3 / §4 第 5 项）。
+    /// 复制路径、说明/局限入口与键盘提示（契约 §2.3 / §4 第 5 项）；
+    /// 并覆盖 v4 两栏语义对照 + 精简/完整模式切换标记。
     /// </summary>
     public static void AssertInteractionMarkers(string html)
     {
@@ -72,6 +73,8 @@ internal static class ReportTestUtil
         [
             "prevChange", "nextChange", "changeIdx", "focusChanges", "fitView",
             "search3", "semSearch", "semChips", "hideBinary", "infoBtn",
+            // v4：精简/完整模式切换 + 两栏对照表头/说明条
+            "diffModeToggle", "semDlHead", "semModeNote",
         ];
         foreach (string elementId in elementIds)
         {
@@ -82,11 +85,23 @@ internal static class ReportTestUtil
         Assert.Contains("copy-btn", html, StringComparison.Ordinal);
         Assert.Contains("sem-row", html, StringComparison.Ordinal);
 
+        // v4：两栏对照 DOM 类名与值内差异高亮标记（由 app.js 渲染）。
+        Assert.Contains("dl-row", html, StringComparison.Ordinal);
+        Assert.Contains("dl-side", html, StringComparison.Ordinal);
+        Assert.Contains("dl-del", html, StringComparison.Ordinal);
+        Assert.Contains("dl-ins", html, StringComparison.Ordinal);
+        Assert.Contains("data-diff-mode=\"concise\"", html, StringComparison.Ordinal);
+        Assert.Contains("data-diff-mode=\"full\"", html, StringComparison.Ordinal);
+        // 模式选择用 localStorage 记住（切换不重新生成报告）。
+        Assert.Contains("localStorage", html, StringComparison.Ordinal);
+
         // 用户可见文案（上一处/下一处变更、聚焦变更、看全图、节点搜索、说明/局限、二进制分组提示）。
         string[] labels =
         [
             "上一处", "下一处", "聚焦变更", "看全图", "搜索节点", "复制路径",
             "说明 / 局限", "仅非二进制", "字节级兜底", "已截断", "显示更多",
+            // v4：精简/完整模式与两栏对照说明
+            "精简", "完整", "切换到完整模式", "左右两栏",
         ];
         foreach (string label in labels)
         {
@@ -179,11 +194,13 @@ internal static class ReportTestUtil
 
     /// <summary>
     /// 断言 semantic 载荷与 DiffReport 完全一致：数量 = Changes.Count + Ignored.Count、
-    /// 逐条 path/kind/binary 与 null 值语义一致、summary/sections/maxValueLength 使用原始口径。
+    /// 逐条 path/kind/binary/category/noise 与 null 值语义一致、summary/sections/maxValueLength 使用原始口径；
+    /// 并校验 v4 精简投影（concise.changes / concise.counts / hidden / categories）。
     /// </summary>
     public static void AssertSemanticPayloadMatchesDiffReport(JsonElement semantic, DiffReport report)
     {
         Assert.Equal(report.HasChanges, semantic.GetProperty("hasChanges").GetBoolean());
+        Assert.Equal(DiffModeNames.ToName(report.Mode), semantic.GetProperty("mode").GetString());
 
         JsonElement summary = semantic.GetProperty("summary");
         Assert.Equal(report.Summary.Changed, summary.GetProperty("changed").GetInt32());
@@ -214,12 +231,62 @@ internal static class ReportTestUtil
             Assert.Equal(entry.Path, change.GetProperty("path").GetString());
             Assert.Equal(ExpectedKind(entry, ignored), change.GetProperty("kind").GetString());
             Assert.Equal(entry.IsBinary, change.GetProperty("binary").GetBoolean());
+            Assert.Equal(DiffCategoryNames.ToJsonName(entry.Category), change.GetProperty("category").GetString());
+            Assert.Equal(entry.HiddenInConcise, change.GetProperty("noise").GetBoolean());
             AssertSerializedValue(change.GetProperty("base"), entry.BaseValue, index, "base");
             AssertSerializedValue(change.GetProperty("mine"), entry.MineValue, index, "mine");
             index++;
         }
 
         AssertSemanticPayloadConsistent(semantic);
+        AssertSemanticConcisePayload(semantic, report);
+    }
+
+    /// <summary>
+    /// v4：断言精简投影与分类元数据自洽 ——
+    /// <c>categories</c> = 全量分类计数、<c>concise.changes</c> 与 <see cref="DiffReport.ConciseChanges"/> 一一对应、
+    /// <c>hidden</c> 计数与 <see cref="DiffReport.HiddenChanges"/> 一致（两种模式数据一次内嵌，前端切换不重新生成）。
+    /// </summary>
+    public static void AssertSemanticConcisePayload(JsonElement semantic, DiffReport report)
+    {
+        JsonElement categories = semantic.GetProperty("categories");
+        foreach (DiffCategory category in Enum.GetValues<DiffCategory>())
+        {
+            int expected = report.CategoryCounts.TryGetValue(category, out int count) ? count : 0;
+            Assert.Equal(expected, categories.GetProperty(DiffCategoryNames.ToJsonName(category)).GetInt32());
+        }
+
+        JsonElement hidden = semantic.GetProperty("hidden");
+        Assert.Equal(report.HiddenCount, hidden.GetProperty("total").GetInt32());
+        foreach (DiffCategory category in new[]
+                 {
+                     DiffCategory.Imports, DiffCategory.Serialization,
+                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                 })
+        {
+            int expected = report.HiddenChanges.Count(entry => entry.Category == category);
+            Assert.Equal(expected, hidden.GetProperty(DiffCategoryNames.ToJsonName(category)).GetInt32());
+        }
+
+        JsonElement concise = semantic.GetProperty("concise");
+        JsonElement conciseChanges = concise.GetProperty("changes");
+        Assert.Equal(report.ConciseChanges.Count, conciseChanges.GetArrayLength());
+        for (int i = 0; i < report.ConciseChanges.Count; i++)
+        {
+            DiffEntry entry = report.ConciseChanges[i];
+            JsonElement change = conciseChanges[i];
+            Assert.Equal(entry.Path, change.GetProperty("path").GetString());
+            Assert.Equal(ExpectedKind(entry, ignored: false), change.GetProperty("kind").GetString());
+            Assert.Equal(DiffCategoryNames.ToJsonName(entry.Category), change.GetProperty("category").GetString());
+            Assert.False(change.GetProperty("noise").GetBoolean(), "精简投影中不应出现 noise 条目");
+        }
+
+        JsonElement conciseCounts = concise.GetProperty("counts");
+        Assert.Equal(report.ConciseChanges.Count, conciseCounts.GetProperty("total").GetInt32());
+        Assert.Equal(report.HiddenCount, conciseCounts.GetProperty("hidden").GetInt32());
+        Assert.Equal(report.ConciseSummary.Added, conciseCounts.GetProperty("added").GetInt32());
+        Assert.Equal(report.ConciseSummary.Removed, conciseCounts.GetProperty("removed").GetInt32());
+        Assert.Equal(report.ConciseSummary.Ignored, conciseCounts.GetProperty("ignored").GetInt32());
     }
 
     /// <summary>按 GraphHtmlReport 的 kind 映射（Ignored 段统一为 Ignored，其余按 ChangeKind）。</summary>

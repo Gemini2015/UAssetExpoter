@@ -36,7 +36,16 @@ dotnet test tests/UAssetExporter.Tests -c Release
 ## 约定
 
 - 报告为**单文件自包含**：不得引入外部 http(s) 资源/CDN；数据通过 `<script id="graph-diff-data" type="application/json">` 内嵌。
+- 语义 diff 为 **Tortoise 风格左右两栏**（左 BASE / 右 MINE）：`Added` 仅右栏、`Removed` 仅左栏、
+  `Changed` 两栏展示并对值做词级差异高亮（`ins.dl-ins` / `del.dl-del`）；行按对象 / 段落分组（`.dl-group`），
+  单滚动容器承载两栏（天然同步滚动），列头固定；≤900px 退化为上下堆叠。
+- **精简 / 完整模式**：顶部 `#diffModeToggle` 切换（`data-diff-mode="concise|full"`，默认精简，选择写 `localStorage`
+  键 `uasset.diffMode`）。内嵌 JSON 一次包含两种模式数据（`semantic.changes` 全量 + `semantic.concise.changes` 精简投影），
+  切换只重渲染前端、不重新生成报告；隐藏条数与分类明细见 `semantic.hidden`（概览页 + `#semModeNote` 展示）。
 - 页面稳定标记（测试/自动化依赖）：`data-tab="overview|semantic|level2|level3"`、`#graph-diff-data`、
+  `#diffModeToggle`、`#semDlHead`（两栏列头）、`#semModeNote`（模式说明条）、`.sem-row.dl-row` / `.dl-side`、
   上一处/下一处按钮、聚焦变更、节点搜索、复制路径等；改版时保持这些标记或同步更新测试。
 - 交互快捷键：`1/2/3/4` 切 tab，`+/-` 缩放，`0` 全图，`F` 聚焦变更，`[`/`]` 上下一处，`Esc` 清除选中，`/` 搜索。
-- 压缩后资源总体积目标 ≤130KB（当前约 105.7KB，见 `artifacts/blueprint-diff-poc/round3/ui/T12-REPORT.md`）。
+- 深链接（截图/自动化）：`#semantic[:kind][:concise|full][:query]`，如 `#semantic:changed:full`、
+  `#semantic:binary`、`#semantic:all:full:Imports%5B116%5D`。
+- 压缩后资源总体积目标 ≤130KB（当前约 117.5KB = app.js 63.7KB + diff.js 19.2KB + styles.css 27.7KB + 模板 6.9KB）。

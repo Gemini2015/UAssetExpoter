@@ -15,6 +15,10 @@ tests/
 │   ├── DT_Items_new.uasset
 │   ├── BP_Player_10001_1.uasset
 │   ├── BP_Player_10001_2.uasset
+│   ├── ABP_10001_old.uasset   # 旧版本 ABP（动画状态机）
+│   ├── ABP_10001_new.uasset   # 新版本 ABP
+│   ├── CR_10003_old.uasset    # 旧版本 ControlRig（RigVM 安全解析）
+│   ├── CR_10003_new.uasset    # 新版本 ControlRig
 │   ├── SM_Cube.uasset
 │   └── T_GridChecker_A.uasset
 ├── UAssetExporter.Tests/           # xUnit 测试工程
@@ -26,8 +30,13 @@ tests/
 │   ├── ReflexivityTests.cs         # 契约 §5.3 自反性
 │   ├── TamperDetectionTests.cs     # 契约 §5.4/§5.5 盲区兜底（篡改字节）
 │   ├── NewFieldsTests.cs           # 契约 §5.6 新增字段存在性
-│   ├── IgnoreAndFormatTests.cs     # 契约 §5.7 忽略规则/格式化（含 binary 分组、Owner+Name 身份路径）
-│   └── CliTests.cs                 # 契约 §5.8 CLI 集成与退出码（含 legacy GUI、--gui 互斥/接线、watchdog 环境变量）
+│   ├── IgnoreAndFormatTests.cs     # 忽略规则/格式化/精简-完整模式（含 binary 分组、Owner+Name 身份路径）
+│   ├── DiffModeTests.cs            # --diff-mode 分类规则、JSON 双模式口径、两栏 HTML 标记
+│   ├── GraphExtractorTests.cs / GraphDiffTests.cs / GraphHtmlReportTests.cs / GraphCliTests.cs
+│   ├── AnimGraphTests.cs           # ABP 图提取、StateMachines 语义、真实对无伪差异、变体检出
+│   ├── SafeParseTests.cs / SafeParseEquivalenceTests.cs / SafeParseDegradationTests.cs
+│   ├── SafeParseControlRigTests.cs / SafeParseControlRigCliTests.cs  # CR 安全解析/等价性/降级
+│   └── CliTests.cs                 # CLI 集成与退出码（含 legacy GUI、--gui 互斥/接线、watchdog 环境变量）
 └── smoke/
     └── smoke-export.ps1            # 全 Content 冒烟导出脚本（不纳入 xunit）
 ```
@@ -44,6 +53,8 @@ tests/
 | `DT_Items_old.uasset` / `_new.uasset` | `..\tests\` | 已知差异（`Rows["80001"].MeleeDamage` 10→30；计划初稿写 90001 是笔误，lead 已修订）、DataTable 确定性 |
 | `SM_Cube.uasset` | `..\Content\LevelPrototyping\Meshes\` | RawExport 数据区篡改 → `RawDataHash`；Trailer 载荷篡改 → `Payloads.Trailer`；RawSerialHash/ExtrasHash |
 | `T_GridChecker_A.uasset` | `..\Content\LevelPrototyping\Textures\` | 纹理内联载荷篡改 → `Payloads.AdditionalFiles` |
+| `ABP_10001_old.uasset` / `_new.uasset` | 内部项目真实语料 相邻两个版本 | ABP 动画状态机图提取（60 图/277 节点）、`StateMachines` 语义无伪差异、图 diff 真实变更 |
+| `CR_10003_old.uasset` / `_new.uasset` | 内部项目真实语料 相邻两个版本 | ControlRig 安全解析（RigVM 病态类回退 + 语义 diff 成功）、安全/全量解析等价性 |
 
 SHA256（复制时的校验值，可用于确认夹具未被篡改）：
 
@@ -56,6 +67,10 @@ BP_Player_10001_1.uasset   08C5BA699BE0520AD6B2BEEB0AADF8B7DC94664CF83B39D6EB688
 BP_Player_10001_2.uasset   36C28B2C7AED3CEA9ACE49426AA5FC2A98CC0F32535B8581B37BF0E9A6103B5B
 SM_Cube.uasset             4680317A8C87F983E077F6C0A6B93FFAA0BA4DBDDBC810960D4553E6AD380A89
 T_GridChecker_A.uasset     BB8334767064B107EC4F4407EF1365E8B9E2DFEFF5984E66D4A6232254DDD02A
+ABP_10001_old.uasset       9C3182CDD1D81386B57F60A2EA959849A7D4EFE55279B99AFC8A804DE245994F
+ABP_10001_new.uasset       6ACC82B7E69D9ABED6D76FDA65BBA17E1A08665087BD44C1F7DCF8E8BAE5055E
+CR_10003_old.uasset        7DD009DB47A97E555FA004606DB50DCC3DD5F39D28CF0875B45CB1825D30ED4A
+CR_10003_new.uasset        4E9302A234C54588BD9AEA8A2B534C70E051011CEC73EC3682179037C74A3D00
 ```
 
 ## 运行方式
@@ -114,21 +129,23 @@ Debug 版导出器导出到 `artifacts/tmp/smoke/`，单个失败不中断，最
   避免其他 agent 构建替换 DLL 造成 `FileLoadException (0x80070020)` 假失败，也避免冒烟进程长期持有构建输出写锁。
 - 每个资产用 `Process.Start` + `WaitForExit(timeoutMs)`；超时先 `taskkill /T /F` 杀进程树、再
   `Kill(entireProcessTree: true)` 兜底，记为 `TIMEOUT`（已知慢资产记 `KNOWN-HANG`）。
-- 单资产默认超时 90s（正常资产 <2s）。`Characters\Mannequins\Rigs\CR_Mannequin_Body.uasset`（16.27MB
-  ControlRig，UAssetAPI 已知慢资产，实测约 288~322s）列入 `-KnownHangAssets`，超时只记 known-hang 不算失败。
+- 单资产默认超时 90s（正常资产 <2s）。`Characters\Mannequins\Rigs\CR_Mannequin_Body.uasset`（17MB ControlRig）
+  在第四轮安全解析后实测约 13.4s / 峰值 323MB（旧版约 288–322s / 10GB+），已可正常导出；脚本中历史
+  `-KnownHangAssets` 名单保留但不再触发。
 - 每次运行会清空 `artifacts/tmp/smoke/`（脚本已校验该目录必须在 `<repo>\artifacts\tmp` 下）。
-- `-KnownLimitationAssets` 默认列入 5 个 ControlRig 资产；实测当前构建下只有
-  `CR_Mannequin_Body.uasset` 超过 90s（记为 known-limitation），另外 4 个可在 90s 内正常导出
-  （成功时正常计入“成功”），不会误报为失败。
+- `-KnownLimitationAssets` 名单保留作兼容；第四轮后 5 个 ControlRig 资产均可在 90s 内正常导出。
 
-## 最近一次验证结果（2026-12-03，最终交付）
+## 最近一次验证结果（2026-12-03，第四轮 diff 体验优化交付）
 
-- `dotnet test tests\UAssetExporter.Tests\UAssetExporter.Tests.csproj --no-build`：
-  **62 通过 / 0 失败 / 0 跳过**（约 16s）。
-  （T5 Minor 修复后追加 3 个 `--gui` 回归：`--gui --format` / `--gui --output` 互斥 exit=2，
-  `--gui` + `UASSET_EXPORTER_DISABLE_GUI=1` 走 GUI 路径 exit=0 且输出 `Base YAML:`。）
-- 全量 smoke（`tests/smoke/smoke-export.ps1`）：536 个 `*.uasset|*.umap`，
-  **成功 535 / 失败 0 / known-limitation 1**，耗时 482.2s。
-  - known-limitation：`Characters\Mannequins\Rigs\CR_Mannequin_Body.uasset`
-    （16.27MB ControlRig，UAssetAPI 解析慢，实测约 288~322s；90s 超时后杀进程树，不算失败）。
-  - 结果文件：`artifacts/tmp/smoke/smoke-result.txt`（535 个 YAML 产物，0 个空文件）。
+- `dotnet test tests\UAssetExporter.Tests\UAssetExporter.Tests.csproj --nologo -v q`：
+  **174 通过 / 0 失败 / 0 跳过**（约 68s；基线 119 + 精简/完整模式 13 + ABP 6 + 安全解析 36）。
+- 真实语料端到端（相邻两个版本，内部项目真实语料）：
+  - ABP_10001/10003/10004：图 60–62 图 / 277–279 节点；默认精简 77–79 条（隐藏 136–200 条噪声），
+    完整模式 278 条左右；状态机未改 → `StateMachines` 差异 0；--format=html 报告两栏可用（ABP 约 1.1MB）。
+  - CR_10001/10003/10004：diff 成功 exit=1，约 1.2–2.3s、峰值 59–67MB（原 UAssetAPI 内存放大 exit 2）。
+  - DA_PlayerModel_*：2 条新增语义差异，精简/完整一致。
+  - 大 ControlRig `CR_Mannequin_Body.uasset`（17MB）：export 约 13.4s / 峰值 323MB（此前约 288–322s / 10GB+），
+    2151 个 RigVMLink/RigHierarchy/RigVM 导出回退原始字节（stderr 汇总警告）。
+- 受控变异：交换 ABP 过渡节点 Extras（等价改接状态机连线）在默认精简模式输出 8 条 from→to 语义变化（exit=1）。
+- Tortoise 模式（`UASSET_EXPORTER_DISABLE_GUI=1`）：exit=0，报告写入 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html`。
+- 证据/截图：`artifacts/tmp/lead-recon/acceptance/`（34 项全 PASS）、`artifacts/tmp/verify/REPORT.md`。

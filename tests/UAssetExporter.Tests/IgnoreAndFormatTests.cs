@@ -184,14 +184,15 @@ public class IgnoreAndFormatTests
             minePayloads[key] = $"md5[{new string('b', 32)}] ({i} bytes)";
         }
 
-        var report = DiffEngine.Compare(baseTree, mineTree, new DiffOptions());
+        var report = DiffEngine.Compare(baseTree, mineTree, new DiffOptions { Mode = DiffMode.Full });
         Assert.Equal(12, report.Summary.BinaryChanged);
         // Summary.Changed 包含 binary 的 Changed 条目（格式化时 binary 单独分组）。
         Assert.Equal(13, report.Summary.Changed);
 
+        // 完整模式：二进制载荷变更单独分组展示（历史行为，由 --diff-mode=full 触发）。
         var console = DiffFormatters.Format("Synthetic", report, "console");
         Assert.Contains("* Binary payload changes (12)", console, StringComparison.Ordinal);
-        Assert.Contains("more (use --format=json or --ignore-payloads)", console, StringComparison.Ordinal);
+        Assert.Contains("more (use --format=json", console, StringComparison.Ordinal);
         Assert.Contains("~ Changed (1)", console, StringComparison.Ordinal);
         // 二进制变更不能混进普通 Changed 分节（分组后普通节只统计非 binary）。
         Assert.DoesNotContain("~ Changed (12)", console, StringComparison.Ordinal);
@@ -199,7 +200,7 @@ public class IgnoreAndFormatTests
         var markdown = DiffFormatters.Format("Synthetic", report, "markdown");
         Assert.Contains("## Changed (1)", markdown, StringComparison.Ordinal);
         Assert.Contains("## Binary payload changes (12)", markdown, StringComparison.Ordinal);
-        Assert.Contains("more (use --format=json or --ignore-payloads)", markdown, StringComparison.Ordinal);
+        Assert.Contains("more (use --format=json", markdown, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -265,7 +266,7 @@ public class IgnoreAndFormatTests
     [Fact]
     public void JsonFormat_HasContractShape()
     {
-        var report = DiffEngine.Compare(BaseTree(), MineTree(), new DiffOptions());
+        var report = DiffEngine.Compare(BaseTree(), MineTree(), new DiffOptions { Mode = DiffMode.Full });
         var json = DiffFormatters.Format("Synthetic", report, "json",
             basePath: @"C:\base.uasset", minePath: @"C:\mine.uasset");
 
@@ -310,7 +311,7 @@ public class IgnoreAndFormatTests
     [Fact]
     public void MarkdownFormat_HasHeadingAndSections()
     {
-        var report = DiffEngine.Compare(BaseTree(), MineTree(), new DiffOptions());
+        var report = DiffEngine.Compare(BaseTree(), MineTree(), new DiffOptions { Mode = DiffMode.Full });
         var markdown = DiffFormatters.Format("Synthetic", report, "markdown");
 
         Assert.Contains("# UAsset Diff", markdown, StringComparison.Ordinal);
@@ -322,7 +323,7 @@ public class IgnoreAndFormatTests
     [Fact]
     public void TextFormat_HasNoAnsiEscapes_AndNoDiffMessage()
     {
-        var report = DiffEngine.Compare(BaseTree(), MineTree(), new DiffOptions());
+        var report = DiffEngine.Compare(BaseTree(), MineTree(), new DiffOptions { Mode = DiffMode.Full });
         var text = DiffFormatters.Format("Synthetic", report, "text");
 
         // 用 Ordinal 比较：xunit 2.5.3 的默认 culture 比较会把控制字符当作可忽略字符（U+001B 会误报）。

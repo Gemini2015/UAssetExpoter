@@ -24,6 +24,9 @@
     unchanged: '#8b949e'
   };
   var SEM_CHUNK = 200;
+  var MODE_KEY = 'uasset.diffMode';
+  var MODE_LABELS = { concise: '精简模式', full: '完整模式' };
+  var SEM_KINDS = ['all', 'changed', 'added', 'removed', 'binary', 'ignored'];
 
   /* ================================================================== */
   /* 基础工具                                                            */
@@ -158,7 +161,8 @@
     diff: null,
     tab: 'overview',
     infoOpen: false,
-    semanticView: { kind: 'all', query: '', expanded: {}, focusPath: null, hideBinary: false },
+    diffMode: 'concise',
+    semanticView: { kind: 'all', query: '', collapsed: {}, focusPath: null, hideBinary: false },
     l2: { graph: 'all', filter: 'all', hideUnchanged: true, query: '', collapsed: {}, selection: null },
     l3: {
       graph: 0, mode: 'side', onlyChanged: false, query: '',
@@ -181,7 +185,7 @@
     });
     ['statChips', 'infoBtn', 'infoPanel', 'assetBar',
       'overviewSemantic', 'overviewGraph',
-      'semInput', 'semSearch', 'semChips', 'semNote', 'semList', 'hideBinary',
+      'diffModeToggle', 'semInput', 'semSearch', 'semChips', 'semNote', 'semModeNote', 'semDlHead', 'semList', 'hideBinary',
       'graphSelect2', 'filter2', 'hideUnchanged2', 'search2', 'blindspot2', 'listHead', 'listScroll', 'detail2',
       'graphSelect3', 'modeToggle', 'onlyChanged3', 'prevChange', 'nextChange', 'changeIdx',
       'focusChanges', 'fitView', 'zoomOut', 'zoomIn', 'zoomLabel', 'search3', 'graphNote', 'toggleDetail3',
@@ -224,11 +228,13 @@
       if (!DIFF) throw new Error('内联 diff 引擎（window.BPDiff）缺失');
       state.report = report;
       state.semantic = report.semantic || null;
+      state.diffMode = resolveInitialDiffMode(report);
       cacheEls();
       state.diff = DIFF.diffAssets(documentOf(report.base), documentOf(report.mine), { label: reportLabel() });
       var deepTab = applyDeepLink();
       populateGraphSelects();
       bindEvents();
+      updateDiffModeUi();
       renderStatChips();
       updateFooter();
       switchTab(deepTab || 'overview');
@@ -249,12 +255,19 @@
     if (TABS.indexOf(tab) < 0) return null;
     var arg = parts[1] || '';
     if (tab === 'semantic') {
-      if (['all', 'changed', 'added', 'removed', 'binary', 'ignored'].indexOf(arg) >= 0) {
-        state.semanticView.kind = arg;
+      // 支持 #semantic[:kind][:concise|full][:query]，如 #semantic:changed:full、#semantic:binary、
+      // #semantic:all:pending。kind / 模式可出现在任意位置，其余部分拼回搜索词。
+      var rest = [];
+      for (var pi = 1; pi < parts.length; pi++) {
+        var part = parts[pi];
+        if (part === 'concise' || part === 'full') { state.diffMode = part; continue; }
+        if (!rest.length && SEM_KINDS.indexOf(part) >= 0) { state.semanticView.kind = part; continue; }
+        rest.push(part);
       }
-      if (parts.length > 2 && parts[2]) {
-        try { state.semanticView.query = decodeURIComponent(parts.slice(2).join(':')); }
-        catch (err) { state.semanticView.query = parts.slice(2).join(':'); }
+      if (rest.length) {
+        var rawQuery = rest.join(':');
+        try { state.semanticView.query = decodeURIComponent(rawQuery); }
+        catch (err) { state.semanticView.query = rawQuery; }
       }
     } else if (tab === 'level2' && (arg === 'all' || /^\d+$/.test(arg))) {
       state.l2.graph = arg;
@@ -304,7 +317,7 @@
     if (!box) return;
     clear(box);
     var sem = state.semantic;
-    var counts = sem && sem.counts ? sem.counts : { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0 };
+    var counts = activeSemanticCounts();
     var semTotal = counts.added + counts.removed + counts.changed + counts.binary;
     var gs = state.diff.stats;
     var graphTotal = gs.graphsAdded + gs.graphsRemoved + gs.nodesAdded + gs.nodesRemoved + gs.nodesChanged +
@@ -355,22 +368,47 @@
     renderOverviewGraph();
   }
 
-  function semanticCounts() {
+  /**
+   * 当前模式（精简 / 完整）下的语义分类计数。数据来自内嵌 JSON：
+   * 完整模式用 semantic.counts；精简模式用 semantic.concise.counts（服务端已按值集合合成 imports 行）。
+   * 计数口径与语义页 chips 一致：binary 单独一类，ignored 单独一类，不重复计入 changed。
+   */
+  function activeSemanticCounts() {
     var sem = state.semantic;
-    if (!sem) return { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0, total: 0 };
-    var c = sem.counts;
-    if (!c) {
-      c = { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0 };
-      asArr(sem.changes).forEach(function (item) {
-        if (item.kind === 'Ignored') c.ignored++;
-        else if (item.binary) c.binary++;
-        else if (item.kind === 'Added') c.added++;
-        else if (item.kind === 'Removed') c.removed++;
-        else c.changed++;
-      });
+    if (!sem) return { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0, total: 0, visible: 0 };
+    var source;
+    if (state.diffMode === 'full') {
+      source = sem.counts || deriveSemanticCounts(asArr(sem.changes).filter(function (c) {
+        return str(c.kind).toLowerCase() !== 'ignored';
+      }));
+    } else {
+      source = (sem.concise && sem.concise.counts) || deriveSemanticCounts(semanticRowsForMode().rows);
     }
-    c.total = c.added + c.removed + c.changed + c.binary + c.ignored;
-    return c;
+    var ignored = num(source.ignored);
+    if (!ignored && sem.summary) ignored = num(sem.summary.ignored);
+    var counts = {
+      added: num(source.added),
+      removed: num(source.removed),
+      changed: num(source.changed),
+      binary: num(source.binary),
+      ignored: ignored
+    };
+    counts.total = counts.added + counts.removed + counts.changed + counts.binary + counts.ignored;
+    counts.visible = counts.added + counts.removed + counts.changed + counts.binary;
+    return counts;
+  }
+
+  function deriveSemanticCounts(items) {
+    var counts = { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0 };
+    items.forEach(function (c) {
+      var kind = str(c.kind).toLowerCase();
+      if (kind === 'ignored') { counts.ignored++; return; }
+      if (c.binary) { counts.binary++; return; }
+      if (kind === 'added') counts.added++;
+      else if (kind === 'removed') counts.removed++;
+      else counts.changed++;
+    });
+    return counts;
   }
 
   function renderOverviewSemantic() {
@@ -378,7 +416,7 @@
     clear(card);
     var head = el('h3');
     head.appendChild(document.createTextNode('语义 diff'));
-    head.appendChild(el('span', 'muted', state.semantic ? 'YAML 对象层 · 全量条目' : '未提供'));
+    head.appendChild(el('span', 'muted', state.semantic ? 'YAML 对象层 · 内嵌全量条目' : '未提供'));
     card.appendChild(head);
 
     if (!state.semantic) {
@@ -386,11 +424,31 @@
       card.appendChild(el('div', 'empty-state', '无语义差异数据'));
       return;
     }
-    var counts = semanticCounts();
+    var counts = activeSemanticCounts();
     var total = counts.added + counts.removed + counts.changed + counts.binary;
     card.appendChild(el('div', 'card-sub',
-      total === 0 ? '两侧语义一致（0 条未忽略差异）' : '共 ' + total + ' 条未忽略差异' +
+      total === 0 ? '当前模式（' + MODE_LABELS[state.diffMode] + '）下 0 条未忽略差异' : '当前模式（' + MODE_LABELS[state.diffMode] + '）下 ' + total + ' 条未忽略差异' +
         (counts.ignored ? ' · ' + counts.ignored + ' 条按规则忽略' : '')));
+
+    // 当前模式 + 隐藏条数 + 一键切换（不重新生成报告；内嵌 JSON 同时包含两种模式的数据）。
+    var modeRow = el('div', 'mode-inline');
+    modeRow.appendChild(el('span', 'mode-badge ' + state.diffMode, MODE_LABELS[state.diffMode]));
+    var hiddenTotal = state.semantic.hidden ? num(state.semantic.hidden.total) : 0;
+    if (hiddenTotal) {
+      modeRow.appendChild(el('span', 'hidden-breakdown',
+        state.diffMode === 'full'
+          ? '全量 ' + (total + hiddenTotal) + ' 条（其中 ' + hiddenTotal + ' 条序列化机制噪声已标记）'
+          : '已隐藏 ' + hiddenTotal + ' 条：' + hiddenBreakdownText(state.semantic)));
+    } else {
+      modeRow.appendChild(el('span', 'hidden-breakdown', '无序列化机制噪声隐藏项'));
+    }
+    var switchBtn = el('button', 'ghost-btn',
+      state.diffMode === 'full' ? '切换到精简模式' : '切换到完整模式');
+    switchBtn.type = 'button';
+    switchBtn.addEventListener('click', function () { setDiffMode(state.diffMode === 'full' ? 'concise' : 'full'); });
+    modeRow.appendChild(switchBtn);
+    card.appendChild(modeRow);
+
     var grid = el('div', 'num-grid');
     [
       ['变更', counts.changed, 'changed', 'changed'],
@@ -438,12 +496,9 @@
   }
 
   function overviewPaths() {
-    var changes = asArr(state.semantic && state.semantic.changes);
+    var rows = semanticRowsForMode().rows;
     var primary = [], binary = [];
-    changes.forEach(function (item) {
-      if (item.kind === 'Ignored') return;
-      (item.binary ? binary : primary).push(item);
-    });
+    rows.forEach(function (item) { (item.binary ? binary : primary).push(item); });
     return primary.concat(binary).slice(0, 10);
   }
 
@@ -527,6 +582,8 @@
     state.semanticView.focusPath = null;
     state.semanticView.hideBinary = false;
     if (els.semSearch) els.semSearch.value = '';
+    // 二进制差异在精简模式被隐藏：点「二进制」时自动切到完整模式，避免落到空列表。
+    if (kind === 'binary' && state.diffMode !== 'full') setDiffMode('full');
     switchTab('semantic');
   }
 
@@ -540,28 +597,363 @@
   }
 
   /* ================================================================== */
-  /* 语义 diff（完整列表）                                                */
+  /* 精简 / 完整模式（内嵌 JSON 已含两种模式数据，切换不重新生成报告）      */
   /* ================================================================== */
 
-  var SEM_GROUPS = [
-    { key: 'added', title: '新增 (Added)', cls: 'g-added', test: function (c) { return !c.binary && str(c.kind).toLowerCase() === 'added'; } },
-    { key: 'removed', title: '删除 (Removed)', cls: 'g-removed', test: function (c) { return !c.binary && str(c.kind).toLowerCase() === 'removed'; } },
-    { key: 'changed', title: '变更 (Changed)', cls: 'g-changed', test: function (c) { return !c.binary && str(c.kind).toLowerCase() === 'changed'; } },
-    { key: 'binary', title: '二进制载荷变更 (Binary payload changes)', cls: 'g-binary', binary: true, test: function (c) { return !!c.binary && str(c.kind).toLowerCase() !== 'ignored'; }, note: '字节级兜底字段（Payloads / Hash / Size 等），可能含序列化噪声' },
-    { key: 'ignored', title: '按规则忽略 (Ignored)', cls: 'g-ignored', test: function (c) { return str(c.kind).toLowerCase() === 'ignored'; } }
-  ];
+  function normalizeMode(mode) { return mode === 'full' ? 'full' : 'concise'; }
 
-  function renderSemantic() {
-    var view = state.semanticView;
-    var box = els.semList;
-    clear(box);
+  function readStoredMode() {
+    try {
+      var value = window.localStorage.getItem(MODE_KEY);
+      return value === 'full' || value === 'concise' ? value : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function storeMode(mode) {
+    try { window.localStorage.setItem(MODE_KEY, mode); } catch (err) { /* file:// 或隐私模式可能禁用 */ }
+  }
+
+  /** 初始模式优先级：localStorage（用户上次选择）→ 报告内嵌 mode（--diff-mode）→ 精简。 */
+  function resolveInitialDiffMode(report) {
+    var stored = readStoredMode();
+    if (stored) return stored;
+    return normalizeMode(report && report.semantic && report.semantic.mode);
+  }
+
+  function setDiffMode(mode, opts) {
+    opts = opts || {};
+    if (normalizeMode(mode) === state.diffMode && !opts.force) { updateDiffModeUi(); return; }
+    state.diffMode = normalizeMode(mode);
+    storeMode(state.diffMode);
+    updateDiffModeUi();
+    if (state.tab === 'overview') renderOverview();
+    else if (state.tab === 'semantic') renderSemantic();
+  }
+
+  function updateDiffModeUi() {
+    if (els.diffModeToggle) {
+      Array.prototype.forEach.call(els.diffModeToggle.querySelectorAll('.seg-btn'), function (btn) {
+        var active = btn.getAttribute('data-diff-mode') === state.diffMode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
     var sem = state.semantic;
-    var counts = semanticCounts();
-    if (els.semSearch) els.semSearch.value = view.query || '';
-    if (els.hideBinary) els.hideBinary.checked = !!view.hideBinary;
+    var visibleEl = $('semSummaryVisible');
+    var hiddenEl = $('semSummaryHidden');
+    if (visibleEl) {
+      var visible = !sem ? 0 : (state.diffMode === 'full'
+        ? asArr(sem.changes).filter(function (c) { return str(c.kind).toLowerCase() !== 'ignored'; }).length
+        : asArr(sem.concise && sem.concise.changes).length);
+      visibleEl.textContent = String(visible);
+    }
+    if (hiddenEl) {
+      var hidden = sem && sem.hidden ? num(sem.hidden.total) : 0;
+      hiddenEl.textContent = state.diffMode === 'concise' && hidden ? '（隐藏 ' + hidden + ' 条）' : '';
+    }
+  }
 
-    // 分类 chips
+  /** 隐藏项的分类明细文案（imports 索引漂移 / 序列化簿记 / 二进制兜底 / 存档元信息）。 */
+  function hiddenBreakdownText(sem) {
+    if (!sem || !sem.hidden) return '';
+    var parts = [];
+    [
+      ['imports', 'imports 索引漂移'],
+      ['serialization', '序列化簿记'],
+      ['binaryFallback', '二进制兜底'],
+      ['derivedSaveMetadata', '存档元信息']
+    ].forEach(function (pair) {
+      var count = num(sem.hidden[pair[0]]);
+      if (count) parts.push(pair[1] + ' ' + count + ' 条');
+    });
+    return parts.join(' · ');
+  }
+
+  /** 当前模式的行：完整模式取全量 changes（去掉 Ignored 段）；精简模式取服务端投影（含 imports 集合行）。 */
+  function semanticRowsForMode() {
+    var sem = state.semantic;
+    if (!sem) return { rows: [], ignored: [] };
+    var changes = asArr(sem.changes);
+    var ignored = changes.filter(function (c) { return str(c.kind).toLowerCase() === 'ignored'; });
+    if (state.diffMode === 'full') {
+      return {
+        rows: changes.filter(function (c) { return str(c.kind).toLowerCase() !== 'ignored'; }),
+        ignored: ignored
+      };
+    }
+    var concise = sem.concise && asArr(sem.concise.changes);
+    if (concise) return { rows: concise, ignored: ignored };
+    // 兼容旧报告（无 concise 段）：按 noise 标记过滤。
+    return {
+      rows: changes.filter(function (c) {
+        return str(c.kind).toLowerCase() !== 'ignored' && !c.noise;
+      }),
+      ignored: ignored
+    };
+  }
+
+  /* ================================================================== */
+  /* 语义 diff（Tortoise 风格左右两栏对照）                               */
+  /* ================================================================== */
+
+  /** “对象 / 段落”分组键：<c>OtherExports[Name=X].Properties.Y</c> → <c>OtherExports[Name=X]</c>；
+   *  <c>Package.ImportCount</c> → <c>Package</c>；<c>Imports[+ /Script/X]</c> / <c>Imports[110]</c> → <c>Imports</c>。
+   *  仅身份键（Name= / Class= / Owner=）方括号并入分组，其余按下标 / 值的方括号只取表名。 */
+  function sectionKeyOf(path) {
+    var text = str(path);
+    var dot = text.indexOf('.');
+    var bracket = text.indexOf('[');
+    if (bracket < 0 || (dot >= 0 && dot < bracket)) {
+      return dot < 0 ? text : text.slice(0, dot);
+    }
+    var inner = text.slice(bracket + 1, bracket + 6);
+    var isIdentity = inner.indexOf('Name=') === 0 || inner.indexOf('Class=') === 0 || inner.indexOf('Owner=') === 0;
+    if (!isIdentity) return text.slice(0, bracket);
+    var depth = 0, quoted = false;
+    for (var i = bracket; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (quoted) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === '"') quoted = false;
+        continue;
+      }
+      if (ch === '"') quoted = true;
+      else if (ch === '[') depth++;
+      else if (ch === ']') {
+        depth--;
+        if (depth === 0) return text.slice(0, i + 1);
+      }
+    }
+    return text;
+  }
+
+  function rowKind(item) { return str(item.kind).toLowerCase(); }
+
+  function rowMatches(item, query, kind) {
+    var itemKind = rowKind(item);
+    if (kind !== 'all') {
+      if (kind === 'binary') { if (!item.binary) return false; }
+      else if (kind !== itemKind) return false;
+    }
+    if (!query) return true;
+    var haystack = str(item.path) + ' ' + str(item.base) + ' ' + str(item.mine) + ' ' + str(item.category);
+    return haystack.toLowerCase().indexOf(query) >= 0;
+  }
+
+  function countsTextForRows(rows) {
+    var added = 0, removed = 0, changed = 0, ignored = 0;
+    rows.forEach(function (item) {
+      switch (rowKind(item)) {
+        case 'added': added++; break;
+        case 'removed': removed++; break;
+        case 'ignored': ignored++; break;
+        default: changed++; break;
+      }
+    });
+    var parts = [];
+    if (added) parts.push('+' + added);
+    if (removed) parts.push('−' + removed);
+    if (changed) parts.push('~' + changed);
+    if (ignored) parts.push('!' + ignored);
+    return parts.length ? parts.join(' ') : '0';
+  }
+
+  function rowsClass(rows) {
+    var added = 0, removed = 0, changed = 0;
+    rows.forEach(function (item) {
+      switch (rowKind(item)) {
+        case 'added': added++; break;
+        case 'removed': removed++; break;
+        default: changed++; break;
+      }
+    });
+    if (!removed && !changed && added) return 'g-added';
+    if (!added && !changed && removed) return 'g-removed';
+    if (!added && !removed && changed) return 'g-changed';
+    return 'g-section';
+  }
+
+  /** 值内差异高亮：公共前后缀裁剪 + LCS，左栏标 del、右栏标 ins（保持 DOM 安全，不使用 innerHTML）。 */
+  function buildWordDiff(baseText, mineText) {
+    var a = tokenizeForDiff(baseText);
+    var b = tokenizeForDiff(mineText);
+    var start = 0;
+    while (start < a.length && start < b.length && a[start] === b[start]) start++;
+    var endA = a.length, endB = b.length;
+    while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+    var matchedA = new Array(a.length);
+    var matchedB = new Array(b.length);
+    var i;
+    for (i = 0; i < a.length; i++) matchedA[i] = i < start || i >= endA;
+    for (i = 0; i < b.length; i++) matchedB[i] = i < start || i >= endB;
+    var midA = a.slice(start, endA), midB = b.slice(start, endB);
+    if (midA.length && midB.length && midA.length * midB.length <= 40000) {
+      var cols = midB.length + 1;
+      var dp = [];
+      var row, col;
+      for (row = 0; row <= midA.length; row++) {
+        dp.push(new Array(cols));
+        for (col = 0; col <= midB.length; col++) dp[row][col] = 0;
+      }
+      for (row = midA.length - 1; row >= 0; row--) {
+        for (col = midB.length - 1; col >= 0; col--) {
+          dp[row][col] = midA[row] === midB[col]
+            ? dp[row + 1][col + 1] + 1
+            : Math.max(dp[row + 1][col], dp[row][col + 1]);
+        }
+      }
+      row = 0; col = 0;
+      while (row < midA.length && col < midB.length) {
+        if (midA[row] === midB[col]) {
+          matchedA[start + row] = true;
+          matchedB[start + col] = true;
+          row++; col++;
+        } else if (dp[row + 1][col] >= dp[row][col + 1]) {
+          row++;
+        } else {
+          col++;
+        }
+      }
+    }
+    return { base: buildHighlightNodes(a, matchedA, true), mine: buildHighlightNodes(b, matchedB, false) };
+  }
+
+  function tokenizeForDiff(text) {
+    var tokens = [];
+    var re = /[A-Za-z0-9_]+|\s+|./g;
+    var match;
+    while ((match = re.exec(str(text))) !== null) tokens.push(match[0]);
+    return tokens;
+  }
+
+  function buildHighlightNodes(tokens, matched, isBase) {
+    var nodes = [];
+    var buffer = '';
+    function flush() {
+      if (!buffer) return;
+      nodes.push(el(isBase ? 'del' : 'ins', isBase ? 'dl-del' : 'dl-ins', buffer));
+      buffer = '';
+    }
+    for (var i = 0; i < tokens.length; i++) {
+      var token = tokens[i];
+      if (matched[i]) { flush(); nodes.push(document.createTextNode(token)); }
+      else if (/^\s+$/.test(token)) { flush(); nodes.push(document.createTextNode(token)); }
+      else buffer += token;
+    }
+    flush();
+    return nodes;
+  }
+
+  function buildDiffSide(side, item, present, highlighted, counters) {
+    var cell = el('div', 'dl-side ' + side + (present ? '' : ' empty'));
+    if (!present) {
+      cell.appendChild(el('span', 'gutter'));
+      var emptyBody = el('div', 'body');
+      emptyBody.appendChild(el('span', 'dl-empty-note', '—'));
+      cell.appendChild(emptyBody);
+      return cell;
+    }
+    counters[side]++;
+    cell.appendChild(el('span', 'gutter', counters[side]));
+    var body = el('div', 'body');
+    var pathline = el('div', 'dl-pathline');
+    pathline.appendChild(el('span', 'dl-path', str(item.path)));
+    var tags = el('span', 'dl-tags');
+    if (item.noise) tags.appendChild(el('span', 'val-tag noise', 'noise'));
+    if (item.binary) tags.appendChild(el('span', 'val-tag', 'binary'));
+    if (item.valueTruncated) tags.appendChild(el('span', 'val-tag trunc', '已截断'));
+    if (tags.firstChild) pathline.appendChild(tags);
+    var copyBtn = el('button', 'copy-btn', '⧉');
+    copyBtn.type = 'button';
+    copyBtn.title = '复制路径';
+    copyBtn.setAttribute('aria-label', '复制路径');
+    copyBtn.addEventListener('click', function () { copyText(str(item.path), copyBtn); });
+    pathline.appendChild(copyBtn);
+    body.appendChild(pathline);
+    var value = side === 'base' ? item.base : item.mine;
+    var valueBox = el('div', 'dl-val');
+    if (highlighted) {
+      highlighted.forEach(function (node) { valueBox.appendChild(node); });
+    } else if (value === null || value === undefined) {
+      valueBox.classList.add('empty');
+      valueBox.textContent = '—';
+    } else {
+      valueBox.textContent = String(value);
+      valueBox.title = String(value);
+    }
+    body.appendChild(valueBox);
+    cell.appendChild(body);
+    return cell;
+  }
+
+  /** 单行：左栏 base、右栏 mine。Added 仅右、Removed 仅左、Changed 两侧 + 值内高亮。 */
+  function buildDiffRow(item, counters) {
+    var kind = rowKind(item);
+    var row = el('div', 'sem-row dl-row k-' + kind + (item.noise ? ' noise' : ''));
+    row.setAttribute('data-path', str(item.path));
+    row.setAttribute('data-kind', str(item.kind));
+    row.setAttribute('data-category', str(item.category || 'semantic'));
+    row.setAttribute('data-noise', item.noise ? '1' : '0');
+    var hasBase, hasMine;
+    if (kind === 'ignored') {
+      hasBase = item.base !== null && item.base !== undefined;
+      hasMine = item.mine !== null && item.mine !== undefined;
+    } else {
+      hasBase = kind !== 'added';
+      hasMine = kind !== 'removed';
+    }
+    var highlight = (kind === 'changed' && hasBase && hasMine)
+      ? buildWordDiff(str(item.base), str(item.mine))
+      : null;
+    row.appendChild(buildDiffSide('base', item, hasBase, highlight ? highlight.base : null, counters));
+    row.appendChild(buildDiffSide('mine', item, hasMine, highlight ? highlight.mine : null, counters));
+    return row;
+  }
+
+  function appendDiffChunk(body, moreHost, rows, start, counters) {
+    clear(moreHost);
+    var end = Math.min(rows.length, start + SEM_CHUNK);
+    for (var i = start; i < end; i++) body.appendChild(buildDiffRow(rows[i], counters));
+    var rest = rows.length - end;
+    if (rest > 0) {
+      var btn = el('button', 'more-link', '显示更多（剩余 ' + rest + ' 条）');
+      btn.type = 'button';
+      btn.addEventListener('click', function () { appendDiffChunk(body, moreHost, rows, end, counters); });
+      moreHost.appendChild(btn);
+    }
+  }
+
+  function buildDiffGroup(opts) {
+    var view = state.semanticView;
+    var collapsed = !!view.collapsed[opts.key];
+    var group = el('div', 'dl-group ' + opts.cls);
+    var head = el('div', 'dl-group-head');
+    head.appendChild(el('span', 'caret', collapsed ? '▶' : '▼'));
+    head.appendChild(el('span', 'g-title', opts.title));
+    if (opts.note) head.appendChild(el('span', 'g-note', opts.note));
+    head.appendChild(el('span', 'g-count', countsTextForRows(opts.rows) + ' · ' + opts.rows.length + ' 条'));
+    head.title = collapsed ? '展开该分组' : '收起该分组';
+    head.addEventListener('click', function () {
+      view.collapsed[opts.key] = !view.collapsed[opts.key];
+      renderSemantic();
+    });
+    group.appendChild(head);
+    if (collapsed) return group;
+    var body = el('div', 'dl-body');
+    var more = el('div', 'dl-more');
+    var counters = { base: 0, mine: 0 };
+    group.appendChild(body);
+    group.appendChild(more);
+    appendDiffChunk(body, more, opts.rows, 0, counters);
+    return group;
+  }
+
+  function renderSemChips(counts) {
+    var view = state.semanticView;
     var chips = els.semChips;
+    if (!chips) return;
     clear(chips);
     [
       ['all', '全部', counts.total],
@@ -571,8 +963,8 @@
       ['binary', '二进制', counts.binary],
       ['ignored', '忽略', counts.ignored]
     ].forEach(function (row) {
-      var btn = el('button', 'chip-btn' + (view.kind === row[0] ? ' active' : '') +
-        (row[2] ? '' : ' zero'));
+      var btn = el('button', 'chip-btn' + (view.kind === row[0] ? ' active' : '') + (row[2] ? '' : ' zero'));
+      btn.type = 'button';
       btn.appendChild(document.createTextNode(row[1]));
       btn.appendChild(el('span', 'cnt', row[2]));
       btn.addEventListener('click', function () {
@@ -580,64 +972,171 @@
         if (view.kind !== 'all') view.query = '';
         if (view.kind === 'binary') view.hideBinary = false;
         if (els.semSearch) els.semSearch.value = view.query;
+        if (view.kind === 'binary' && state.diffMode !== 'full') { setDiffMode('full'); return; }
         renderSemantic();
       });
       chips.appendChild(btn);
     });
+  }
+
+  function renderSemanticHeader() {
+    var head = els.semDlHead;
+    if (!head) return;
+    clear(head);
+    var report = state.report || {};
+    var baseName = str((report.base && report.base.fileName) || '(base)');
+    var mineName = str((report.mine && report.mine.fileName) || '(mine)');
+    [
+      ['base', 'BASE 基准', baseName],
+      ['mine', 'MINE 对比', mineName]
+    ].forEach(function (row) {
+      var cell = el('div', 'dl-th ' + row[0]);
+      cell.appendChild(el('span', 'side-tag', row[1]));
+      cell.appendChild(el('span', 'fname', row[2]));
+      cell.title = row[0] === 'base' ? '左栏：旧版本（base）' : '右栏：新版本（mine）';
+      head.appendChild(cell);
+    });
+  }
+
+  function renderSemanticModeNote() {
+    var box = els.semModeNote;
+    if (!box) return;
+    clear(box);
+    var sem = state.semantic;
+    var full = state.diffMode === 'full';
+    box.appendChild(el('span', 'mode-badge ' + state.diffMode, MODE_LABELS[state.diffMode]));
+    if (!sem) {
+      box.appendChild(el('span', null, '本次报告未提供语义 diff 数据。'));
+      return;
+    }
+    var hiddenTotal = sem.hidden ? num(sem.hidden.total) : 0;
+    if (full) {
+      box.appendChild(el('span', null, '展示全量语义差异' +
+        (hiddenTotal ? '（其中 ' + hiddenTotal + ' 条为 UE 序列化机制噪声，已用 noise 标记）' : '')));
+    } else {
+      box.appendChild(el('span', null, '仅展示用户语义差异' +
+        (hiddenTotal ? '；已隐藏 ' + hiddenTotal + ' 条 UE 序列化机制噪声' : '；未检测到序列化机制噪声')));
+      if (hiddenTotal) box.appendChild(el('span', 'hidden-breakdown', '（' + hiddenBreakdownText(sem) + '）'));
+    }
+    if (hiddenTotal || full) {
+      var btn = el('button', 'ghost-btn mode-action', full ? '切换到精简模式' : '切换到完整模式');
+      btn.type = 'button';
+      btn.addEventListener('click', function () { setDiffMode(full ? 'concise' : 'full'); });
+      box.appendChild(btn);
+    }
+  }
+
+  function renderSemantic() {
+    var view = state.semanticView;
+    var box = els.semList;
+    var sem = state.semantic;
+    if (!box) return;
+    clear(box);
+    if (els.semSearch) els.semSearch.value = view.query || '';
+    if (els.hideBinary) els.hideBinary.checked = !!view.hideBinary;
+    updateDiffModeUi();
+    renderSemanticHeader();
+    renderSemanticModeNote();
+    var counts = activeSemanticCounts();
+    renderSemChips(counts);
 
     if (!sem) {
-      els.semNote.textContent = '';
+      if (els.semNote) els.semNote.textContent = '';
       box.appendChild(buildEmptyState('无语义 diff 数据', '本次报告未提供 YAML 对象层语义 diff（仅图 diff 模式）。'));
       return;
     }
 
+    var data = semanticRowsForMode();
     var query = norm(view.query);
-    var all = asArr(sem.changes);
-    var shown = 0;
-    var totalMatched = 0;
+    var full = state.diffMode === 'full';
+    var binaryRows = [];
+    var regularRows = [];
+    data.rows.forEach(function (item) { (item.binary ? binaryRows : regularRows).push(item); });
+    if (full && view.hideBinary) binaryRows = [];
+
     var container = el('div');
-    SEM_GROUPS.forEach(function (group) {
-      if (view.kind !== 'all' && view.kind !== group.key) return;
-      if (group.key === 'binary' && view.hideBinary && view.kind === 'all') return;
-      var items = all.filter(group.test);
-      var matched = items;
-      if (query) {
-        matched = items.filter(function (c) {
-          var haystack = (str(c.path) + ' ' + str(c.base) + ' ' + str(c.mine)).toLowerCase();
-          return haystack.indexOf(query) >= 0;
-        });
+    var matchedTotal = 0;
+    var sectionOrder = [];
+    var sectionMap = Object.create(null);
+    regularRows.forEach(function (item) {
+      var key = sectionKeyOf(str(item.path));
+      var bucket = sectionMap[key];
+      if (!bucket) {
+        bucket = { key: key, rows: [] };
+        sectionMap[key] = bucket;
+        sectionOrder.push(key);
       }
-      totalMatched += matched.length;
-      if (matched.length === 0) return;
-      var details = el('details', 'sem-group ' + group.cls);
-      var expandedKey = group.key;
-      details.open = query ? true : view.expanded[expandedKey] !== false;
-      details.addEventListener('toggle', function () { view.expanded[expandedKey] = details.open; });
-      var summary = el('summary');
-      summary.appendChild(el('span', 'caret', '▶'));
-      summary.appendChild(el('span', 'g-title', group.title));
-      if (group.note) summary.appendChild(el('span', 'g-note', group.note));
-      summary.appendChild(el('span', 'g-count', matched.length + (query && matched.length !== items.length ? ' / ' + items.length : '') + ' 条'));
-      details.appendChild(summary);
-      var rows = el('div', 'sem-rows');
-      var more = el('div', 'sem-more');
-      details.appendChild(rows);
-      details.appendChild(more);
-      appendSemanticChunk(rows, more, matched, 0, group.key);
-      shown += matched.length;
-      container.appendChild(details);
+      bucket.rows.push(item);
     });
-    box.appendChild(container);
-    if (shown === 0) {
-      var filtered = !!(query || view.kind !== 'all' || view.hideBinary);
-      box.appendChild(buildEmptyState(
-        filtered ? '没有匹配的差异' : '语义一致',
-        filtered
-          ? '当前搜索 / 分类 /「仅非二进制」过滤下没有条目，试试清空筛选。'
-          : '两侧 YAML 对象层没有未忽略差异' + (counts.ignored ? '（' + counts.ignored + ' 条被忽略规则消除，可查看「忽略」分类）' : '') + '。'));
+    sectionOrder.forEach(function (key) {
+      var bucket = sectionMap[key];
+      var rows = bucket.rows.filter(function (item) { return rowMatches(item, query, view.kind); });
+      if (!rows.length) return;
+      matchedTotal += rows.length;
+      container.appendChild(buildDiffGroup({
+        key: 'sec:' + key,
+        title: key,
+        cls: rowsClass(rows),
+        rows: rows
+      }));
+    });
+
+    // 二进制聚合分组（完整模式可见；精简模式下被隐藏并用计数说明）。
+    if (view.kind === 'all' || view.kind === 'binary') {
+      var binaryMatched = binaryRows.filter(function (item) { return rowMatches(item, query, 'binary'); });
+      if (binaryMatched.length) {
+        matchedTotal += binaryMatched.length;
+        container.appendChild(buildDiffGroup({
+          key: 'binary',
+          title: '二进制载荷变更 (Binary payload changes)',
+          cls: 'g-binary',
+          note: '字节级兜底字段（Payloads / Hash / Size 等），可能含序列化噪声',
+          rows: binaryMatched
+        }));
+      }
     }
-    els.semNote.textContent = (query ? '搜索 "' + view.query + '" · ' : '') + '共 ' + totalMatched + ' 条' +
-      (shown ? ' · 全部可浏览' : '');
+
+    // 按规则忽略的差异（两种模式都保留，供核对忽略规则）。
+    if (view.kind === 'all' || view.kind === 'ignored') {
+      var ignoredMatched = data.ignored.filter(function (item) { return rowMatches(item, query, 'ignored'); });
+      if (ignoredMatched.length) {
+        matchedTotal += ignoredMatched.length;
+        container.appendChild(buildDiffGroup({
+          key: 'ignored',
+          title: '按规则忽略 (Ignored)',
+          cls: 'g-ignored',
+          note: '--ignore / --ignore-file / --ignore-payloads 命中',
+          rows: ignoredMatched
+        }));
+      }
+    }
+
+    var filtered = !!(query || view.kind !== 'all' || view.hideBinary);
+    if (!container.firstChild) {
+      if (view.kind === 'binary' && !full) {
+        var switchBox = el('div', 'empty-state');
+        switchBox.appendChild(el('b', 'big', '精简模式已隐藏二进制兜底差异'));
+        switchBox.appendChild(el('span', null, '这些条目属于字节级 hash/size 兜底（Payloads / Hash / Size 等），在完整模式可见。'));
+        var switchBtn = el('button', 'ghost-btn', '切换到完整模式查看');
+        switchBtn.type = 'button';
+        switchBtn.addEventListener('click', function () { setDiffMode('full'); });
+        switchBox.appendChild(switchBtn);
+        box.appendChild(switchBox);
+      } else {
+        box.appendChild(buildEmptyState(
+          filtered ? '没有匹配的差异' : '语义一致',
+          filtered
+            ? '当前搜索 / 分类 /「仅非二进制」过滤下没有条目，试试清空筛选。'
+            : '当前模式（' + MODE_LABELS[state.diffMode] + '）下没有未忽略的语义差异' +
+              (counts.ignored ? '（' + counts.ignored + ' 条被忽略规则消除，可查看「忽略」分类）' : '') + '。'));
+      }
+    } else {
+      box.appendChild(container);
+    }
+    if (els.semNote) {
+      els.semNote.textContent = (query ? '搜索 "' + view.query + '" · ' : '') +
+        MODE_LABELS[state.diffMode] + ' · 可见 ' + matchedTotal + ' 条 · 左 base / 右 mine 行对齐';
+    }
 
     if (view.focusPath) {
       var target = view.focusPath;
@@ -654,69 +1153,6 @@
         }
       }, 0);
     }
-  }
-
-  function appendSemanticChunk(rowsHost, moreHost, items, start, groupKey) {
-    clear(moreHost);
-    var end = Math.min(items.length, start + SEM_CHUNK);
-    for (var i = start; i < end; i++) rowsHost.appendChild(buildSemanticRow(items[i], groupKey));
-    var rest = items.length - end;
-    if (rest > 0) {
-      var btn = el('button', 'more-link', '显示更多（剩余 ' + rest + ' 条）');
-      btn.addEventListener('click', function () { appendSemanticChunk(rowsHost, moreHost, items, end, groupKey); });
-      moreHost.appendChild(btn);
-    }
-  }
-
-  function buildSemanticRow(item, groupKey) {
-    var kind = str(item.kind).toLowerCase();
-    var dotClass = item.binary ? 'binary' : (kind === 'ignored' ? 'ignored' : kind);
-    var row = el('div', 'sem-row');
-    row.setAttribute('data-path', str(item.path));
-    row.appendChild(kindDot(dotClass));
-    row.appendChild(el('span', 'sem-path', item.path));
-    var copyBtn = el('button', 'copy-btn', '⧉');
-    copyBtn.title = '复制路径';
-    copyBtn.setAttribute('aria-label', '复制路径');
-    copyBtn.addEventListener('click', function () { copyText(str(item.path), copyBtn); });
-    row.appendChild(copyBtn);
-    var vals = el('div', 'vals');
-    if (item.kind === 'Added' && item.base === null && item.mine !== null) {
-      vals.classList.add('one');
-      vals.appendChild(buildValue(item.mine, 'mine'));
-    } else if (item.kind === 'Removed' && item.mine === null && item.base !== null) {
-      vals.classList.add('one');
-      vals.appendChild(buildValue(item.base, 'base'));
-    } else {
-      vals.appendChild(buildValue(item.base, 'base'));
-      vals.appendChild(el('span', 'val-arrow', '→'));
-      vals.appendChild(buildValue(item.mine, 'mine'));
-    }
-    if (item.binary) {
-      var wrap = el('div');
-      wrap.appendChild(vals);
-      wrap.appendChild(el('span', 'val-tag', ' binary'));
-      if (item.valueTruncated) wrap.appendChild(el('span', 'val-tag trunc', ' 已截断'));
-      row.appendChild(wrap);
-    } else if (item.valueTruncated) {
-      var wrap2 = el('div');
-      wrap2.appendChild(vals);
-      wrap2.appendChild(el('span', 'val-tag trunc', '已截断'));
-      row.appendChild(wrap2);
-    } else {
-      row.appendChild(vals);
-    }
-    return row;
-  }
-
-  function buildValue(value, sideClass) {
-    if (value === null || value === undefined) {
-      var empty = el('span', 'val ' + sideClass, '—');
-      return empty;
-    }
-    var code = el('span', 'val ' + sideClass, String(value));
-    code.title = String(value);
-    return code;
   }
 
   function buildEmptyState(title, detail) {
@@ -2028,6 +2464,15 @@
         els.infoPanel.classList.toggle('hidden', !state.infoOpen);
         els.infoBtn.setAttribute('aria-expanded', state.infoOpen ? 'true' : 'false');
         els.infoBtn.classList.toggle('active', state.infoOpen);
+      });
+    }
+
+    // 精简 / 完整模式切换（内嵌 JSON 已含两种模式数据，切换不重新生成报告）。
+    if (els.diffModeToggle) {
+      els.diffModeToggle.addEventListener('click', function (event) {
+        var btn = event.target.closest ? event.target.closest('.seg-btn') : null;
+        if (!btn) return;
+        setDiffMode(btn.getAttribute('data-diff-mode'));
       });
     }
 

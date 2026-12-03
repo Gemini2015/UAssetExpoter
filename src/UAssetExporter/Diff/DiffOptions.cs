@@ -17,4 +17,14 @@ public sealed class DiffOptions
 
     /// <summary>报告中单个值显示的最大长度（字符）；&lt;= 0 表示不截断。</summary>
     public int MaxValueLength { get; init; } = 160;
+
+    /// <summary>
+    /// 展示模式（默认 <see cref="DiffMode.Concise"/>）。只决定 <see cref="DiffReport"/> 的
+    /// <see cref="DiffReport.ConciseChanges"/> 投影与格式化器默认输出；原始 <see cref="DiffReport.Changes"/>
+    /// 始终是完整集合，<see cref="DiffReport.HasChanges"/> 与退出码不受模式影响。
+    /// </summary>
+    public DiffMode Mode { get; init; } = DiffMode.Concise;
+
+    /// <summary>精简模式分类 / 降噪规则（默认 <see cref="ConciseDiffRules.Default"/>）。</summary>
+    public ConciseDiffRules Rules { get; init; } = ConciseDiffRules.Default;
 }

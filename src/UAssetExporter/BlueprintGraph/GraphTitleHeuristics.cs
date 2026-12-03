@@ -16,6 +16,9 @@ internal static class GraphTitleHeuristics
         "DelegateReference.MemberName",
         "MacroGraphReference.MacroGraph",
         "CustomFunctionName",
+        // 动画图 / 状态机节点：AnimGetter 缓存的函数标题、状态别名。
+        "CachedTitle",
+        "StateAliasName",
     };
 
     public static string BuildTitle(IReadOnlyDictionary<string, object?> properties, string fallback)

@@ -310,6 +310,12 @@ public static class GraphHtmlReport
     /// <summary>
     /// 完整语义 diff 载荷：保留既有 summary 字段，并追加全部 Changes + Ignored
     /// （kind=Added/Removed/Changed/Ignored、path/base/mine/binary/valueTruncated）与 counts。
+    /// <para>
+    /// 报告内嵌一次全量数据即可支持前端「精简 / 完整」切换，无需重新生成报告：
+    /// 额外携带 <c>mode</c>（初始模式）、<c>categories</c>（全量分类计数）、
+    /// <c>hidden</c>（精简模式隐藏计数）与 <c>concise</c>（精简投影条目 + 计数，
+    /// 其中 imports 表已由服务端按值集合比较合成人类可读的新增/删除行）。
+    /// </para>
     /// </summary>
     private static Dictionary<string, object?>? BuildSemanticPayload(DiffReport? semantic)
     {
@@ -345,9 +351,67 @@ public static class GraphHtmlReport
         foreach (var entry in semantic.Ignored)
             changes.Add(BuildChangePayload(entry, "Ignored", ignored: true));
 
+        // 精简投影：服务端已按 ConciseDiffRules 过滤噪声并用 import 集合差异替代索引漂移。
+        var conciseChanges = new List<Dictionary<string, object?>>(semantic.ConciseChanges.Count);
+        var conciseCounts = new int[4];
+        foreach (var entry in semantic.ConciseChanges)
+        {
+            conciseChanges.Add(BuildChangePayload(entry, "Ignored", ignored: false));
+            if (entry.IsBinary)
+            {
+                conciseCounts[3]++;
+                continue;
+            }
+
+            switch (entry.Kind)
+            {
+                case ChangeKind.Added:
+                    conciseCounts[0]++;
+                    break;
+                case ChangeKind.Removed:
+                    conciseCounts[1]++;
+                    break;
+                default:
+                    conciseCounts[2]++;
+                    break;
+            }
+        }
+
+        var hiddenByCategory = new Dictionary<DiffCategory, int>();
+        foreach (var entry in semantic.HiddenChanges)
+            hiddenByCategory[entry.Category] = hiddenByCategory.TryGetValue(entry.Category, out var hiddenCount)
+                ? hiddenCount + 1
+                : 1;
+
+        var categories = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var category in new[]
+                 {
+                     DiffCategory.Semantic, DiffCategory.Imports, DiffCategory.Serialization,
+                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                 })
+        {
+            categories[DiffCategoryNames.ToJsonName(category)] =
+                semantic.CategoryCounts.TryGetValue(category, out var categoryCount) ? categoryCount : 0;
+        }
+
+        var hidden = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["total"] = semantic.HiddenCount,
+        };
+        foreach (var category in new[]
+                 {
+                     DiffCategory.Imports, DiffCategory.Serialization,
+                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                 })
+        {
+            hidden[DiffCategoryNames.ToJsonName(category)] =
+                hiddenByCategory.TryGetValue(category, out var hiddenCount) ? hiddenCount : 0;
+        }
+
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["hasChanges"] = semantic.HasChanges,
+            ["mode"] = DiffModeNames.ToName(semantic.Mode),
             ["summary"] = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["changed"] = summary.Changed,
@@ -357,7 +421,6 @@ public static class GraphHtmlReport
                 ["binaryChanged"] = summary.BinaryChanged,
                 ["sections"] = summary.Sections,
             },
-            ["changes"] = changes,
             ["counts"] = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["added"] = counts[0],
@@ -366,6 +429,23 @@ public static class GraphHtmlReport
                 ["binary"] = counts[3],
                 ["ignored"] = semantic.Ignored.Count,
             },
+            ["categories"] = categories,
+            ["hidden"] = hidden,
+            ["concise"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["counts"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["added"] = conciseCounts[0],
+                    ["removed"] = conciseCounts[1],
+                    ["changed"] = conciseCounts[2],
+                    ["binary"] = conciseCounts[3],
+                    ["ignored"] = semantic.Ignored.Count,
+                    ["total"] = semantic.ConciseChanges.Count,
+                    ["hidden"] = semantic.HiddenCount,
+                },
+                ["changes"] = conciseChanges,
+            },
+            ["changes"] = changes,
             ["maxValueLength"] = semantic.MaxValueLength,
         };
     }
@@ -390,6 +470,8 @@ public static class GraphHtmlReport
             ["base"] = baseText,
             ["mine"] = mineText,
             ["binary"] = entry.IsBinary,
+            ["category"] = DiffCategoryNames.ToJsonName(entry.Category),
+            ["noise"] = entry.HiddenInConcise,
             ["valueTruncated"] = (entry.BaseValue is not null && baseTruncated) ||
                                   (entry.MineValue is not null && mineTruncated),
         };
@@ -484,9 +566,17 @@ public static class GraphHtmlReport
         sb.AppendLine("  <span class=\"asset-arrow\" aria-hidden=\"true\">→</span>");
         AppendAssetCard(sb, "MINE", "对比", input.MineAssetPath, mineGraph, mineDoc, mineStats);
         sb.AppendLine("  <div class=\"asset-summary\">");
-        sb.Append("    <span class=\"sum\"><span class=\"muted\">语义差异</span> <b>");
-        sb.Append(input.SemanticDiff is { } semantic ? SemanticTotal(semantic) : 0);
-        sb.Append("</b></span>");
+        sb.Append("    <span class=\"sum\"><span class=\"muted\">语义差异</span> <b id=\"semSummaryVisible\">");
+        sb.Append(input.SemanticDiff is { } semantic ? SemanticVisibleCount(semantic) : 0);
+        sb.Append("</b>");
+        if (input.SemanticDiff is { HiddenCount: > 0 } hiddenSemantic)
+        {
+            sb.Append("<span class=\"muted\" id=\"semSummaryHidden\">（隐藏 ")
+                .Append(hiddenSemantic.HiddenCount)
+                .Append(" 条）</span>");
+        }
+
+        sb.Append("</span>");
         sb.Append("    <span class=\"sum\"><span class=\"muted\">图差异</span> <b>");
         sb.Append(input.GraphDiff?.Summary.TotalChanges ?? 0);
         sb.Append("</b></span>");
@@ -501,7 +591,9 @@ public static class GraphHtmlReport
         return sb.ToString();
     }
 
-    private static int SemanticTotal(DiffReport semantic) => semantic.Changes.Count;
+    /// <summary>当前模式下可见的语义差异条数（默认精简；--diff-mode=full 时为全量）。</summary>
+    private static int SemanticVisibleCount(DiffReport semantic)
+        => semantic.Mode == DiffMode.Full ? semantic.Changes.Count : semantic.ConciseChanges.Count;
 
     private static void AppendAssetCard(
         StringBuilder sb,
@@ -560,6 +652,7 @@ public static class GraphHtmlReport
             .AppendLine("</b></li>");
         sb.AppendLine("      <li><span class=\"muted\">报告形态</span><b>单文件 · 离线 · 无外部依赖</b></li>");
         sb.AppendLine("      <li><span class=\"muted\">数据口径</span><b>graph-diff JSON v1 + 语义 diff 全量条目</b></li>");
+        sb.AppendLine("      <li><span class=\"muted\">语义 diff 模式</span><b>精简（默认）/ 完整 · 顶部可切换</b></li>");
         sb.AppendLine("    </ul>");
         sb.AppendLine("  </section>");
 
@@ -599,6 +692,10 @@ public static class GraphHtmlReport
         sb.AppendLine("      <li><b>节点标题</b>为启发式展示（display-only），不参与 diff 判定；节点位置与属性来自序列化 tagged properties。</li>");
         sb.AppendLine("      <li><b>pin 位置</b>按节点内行序排布（序列化数据不含 pin 像素坐标）；连线按逻辑 endpoint 去重后统计 added / removed。</li>");
         sb.AppendLine("      <li><b>两条 diff 管线</b>：语义 diff 比较 YAML 对象层；图 diff 比较节点 / pin / 连线层。两者计数口径不同、互不替代。</li>");
+        sb.AppendLine("      <li><b>精简模式（默认）</b>：隐藏 UE 序列化机制噪声 —— imports 表索引漂移（改为按值集合比较，只列真正新增 / 删除的 import）、");
+        sb.AppendLine("        PathSegmentStartIndex / PathSegmentCount 等序列化簿记、二进制兜底 hash（RawSerialHash / RawDataHash / ExtrasHash 等）与");
+        sb.AppendLine("        Package.ImportCount / ExportCount / NameCount / RecordedEngineVersion 等存档派生元信息。完整模式展示全量差异，");
+        sb.AppendLine("        两种模式的差异存在性与退出码口径完全一致。判据宁可保守：不确定的字段一律保留为语义差异。</li>");
         sb.AppendLine("      <li><b>二进制载荷兜底</b>：Payloads/Hash/Size 等字段属字节级兜底，可能包含序列化噪声，在语义页单独分组标注。</li>");
         sb.Append("      <li><b>版本假设</b>：解析器按引擎版本参数选择布局（本次：").Append(H(engine))
             .AppendLine("），未知版本缺失 CustomVersion 时 fail-open + warning，关键布局不可识别时 fail-closed。</li>");
