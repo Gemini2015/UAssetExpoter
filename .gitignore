@@ -29,3 +29,7 @@ Desktop.ini
 
 ## Local agent artifacts / scratch outputs
 artifacts/
+
+## graph-viewer 前端源码的 npm 依赖
+tools/graph-viewer/node_modules/
+

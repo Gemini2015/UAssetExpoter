@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,7 +17,7 @@ Usage:
   UAssetExporter setup
   UAssetExporter export --asset=<path> --output=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
   UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
-                      [--format=<format>] [--output=<path>] [--quiet] [--gui]
+                      [--format=<format>] [--output=<path>] [--quiet] [--gui] [--tortoise]
                       [--ignore=<glob>...] [--ignore-file=<path>] [--ignore-payloads]
   UAssetExporter -h | --help
 
@@ -38,6 +39,10 @@ Options:
                                 html 为可视化报告（语义 diff + 图 diff + 单文件自包含 HTML）
   --quiet                       diff 只返回退出码，不输出报告内容
   --gui                         diff 强制使用外部 GUI diff 工具（不能与 --format/--output/--quiet 同时使用；legacy GUI 退出码恒为 0）
+  --tortoise                    diff 的 TortoiseSVN/TortoiseGit 集成模式：生成完整 HTML 报告并用默认浏览器打开
+                                （写入 %TEMP%\UAssetExporter\tortoise\<8位路径hash>\diff.html；除参数错误 exit 2 外退出码恒为 0；
+                                不能与 --format/--output/--quiet/--gui 同时使用；设置环境变量 UASSET_EXPORTER_DISABLE_GUI=1/true
+                                时不打开浏览器、只生成报告）
   --ignore=<glob>               diff 忽略规则 glob（仅作用于 YAML 语义 diff、不影响图 diff；可重复，* 段内任意字符、? 段内单字符）
   --ignore-file=<path>          diff 忽略规则文件（仅作用于 YAML 语义 diff；每行一条，# 开头为注释）
   --ignore-payloads             diff 忽略所有二进制载荷兜底差异（仅作用于 YAML 语义 diff）
@@ -256,7 +261,30 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
 
     var quiet = GetFlag(arguments, "--quiet");
     var gui = GetFlag(arguments, "--gui");
+    var tortoise = GetFlag(arguments, "--tortoise");
     var ignorePayloads = GetFlag(arguments, "--ignore-payloads");
+
+    // --tortoise 固定“生成 HTML 报告 + 默认浏览器打开”，与其它报告/GUI 参数互斥：明确报错而不是静默忽略。
+    if (tortoise)
+    {
+        var conflictingOptions = new List<string>();
+        if (format is not null)
+            conflictingOptions.Add("--format");
+        if (outputPath is not null)
+            conflictingOptions.Add("--output");
+        if (quiet)
+            conflictingOptions.Add("--quiet");
+        if (gui)
+            conflictingOptions.Add("--gui");
+
+        if (conflictingOptions.Count > 0)
+        {
+            Console.Error.WriteLine(
+                $"错误: --tortoise 不能与 --format/--output/--quiet/--gui 同时使用（冲突参数：{string.Join("、", conflictingOptions)}）：" +
+                "--tortoise 固定生成 HTML 报告并用默认浏览器打开。");
+            return 2;
+        }
+    }
 
     // --gui 强制外部 GUI 模式，与报告模式参数互斥：明确报错而不是静默忽略（docopt 本身接受任意组合）。
     if (gui && (format is not null || outputPath is not null || quiet))
@@ -294,6 +322,11 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
     {
         BlueprintDetail = ParseBlueprintDetail(blueprintDetail),
     };
+
+    // --tortoise：TortoiseSVN/TortoiseGit 集成入口。资产解析/报告生成级异常在此内部兜底（写 diff-error.txt 后 exit 0），
+    // 参数错误（文件缺失、非法 --blueprint-detail/--engine-version、忽略规则文件缺失等）仍在上方按 exit 2 返回。
+    if (tortoise)
+        return RunTortoiseDiff(basePath, minePath, ueVersion, exportOptions, ignorePatterns, ignorePayloads);
 
     Dictionary<string, object?> baseRoot;
     // 解析阶段看门狗：每个文件单独计时，超时/内存超限时直接 stderr 报错并 exit 2。
@@ -465,6 +498,73 @@ static int RunHtmlReportMode(
     string minePath,
     EngineVersion ueVersion)
 {
+    (string Html, GraphDiffResult? GraphDiff, GraphExtractionResult BaseGraph, GraphExtractionResult MineGraph, List<string> DegradationWarnings) built;
+    try
+    {
+        built = BuildHtmlReportContent(report, basePath, minePath, ueVersion);
+    }
+    catch (Exception exception)
+    {
+        WriteError("生成 HTML 报告失败", exception);
+        return 2;
+    }
+
+    var html = built.Html;
+    if (outputPath is not null)
+    {
+        try
+        {
+            var outputDirectory = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(outputDirectory) && !Directory.Exists(outputDirectory))
+                Directory.CreateDirectory(outputDirectory);
+
+            File.WriteAllText(outputPath, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        }
+        catch (Exception exception)
+        {
+            WriteError($"写入 HTML 报告文件失败 ({outputPath})", exception);
+            return 2;
+        }
+    }
+
+    if (!quiet)
+    {
+        var summaryLine = FormatGraphSummaryLine(built.GraphDiff, built.BaseGraph, built.MineGraph);
+        if (outputPath is not null)
+        {
+            Console.WriteLine($"报告已写入: {outputPath}");
+            Console.WriteLine(summaryLine);
+        }
+        else
+        {
+            // 无 --output 时 HTML 本体写 stdout（可重定向保存）；摘要/警告走 stderr，避免污染报告内容。
+            Console.Out.Write(html);
+            Console.Error.WriteLine(summaryLine);
+        }
+
+        foreach (var warning in built.DegradationWarnings)
+            Console.Error.WriteLine($"警告: {warning}");
+
+        var parseWarningCount = built.BaseGraph.Warnings.Count
+            + built.MineGraph.Warnings.Count
+            + (built.GraphDiff?.Warnings.Count ?? 0);
+        if (parseWarningCount > 0)
+            Console.Error.WriteLine($"警告: 图提取/图 diff 共 {parseWarningCount} 条解析警告（详见 HTML 报告）。");
+    }
+
+    return report.HasChanges || (built.GraphDiff?.HasChanges ?? false) ? 1 : 0;
+}
+
+/// <summary>
+/// --format=html 与 --tortoise 共用的报告内容构建：图提取（失败降级 warning）→ 两侧均支持才图 diff →
+/// GraphHtmlReport.Render。渲染级异常向上抛，由调用方决定语义（报告模式 exit 2；--tortoise 写 diff-error.txt 后 exit 0）。
+/// </summary>
+static (string Html, GraphDiffResult? GraphDiff, GraphExtractionResult BaseGraph, GraphExtractionResult MineGraph, List<string> DegradationWarnings) BuildHtmlReportContent(
+    DiffReport report,
+    string basePath,
+    string minePath,
+    EngineVersion ueVersion)
+{
     var extraWarnings = new List<GraphWarning>();
     var degradationWarnings = new List<string>();
 
@@ -486,69 +586,18 @@ static int RunHtmlReportMode(
         }
     }
 
-    string html;
-    try
+    var html = GraphHtmlReport.Render(new GraphHtmlReportInput
     {
-        html = GraphHtmlReport.Render(new GraphHtmlReportInput
-        {
-            BaseAssetPath = basePath,
-            MineAssetPath = minePath,
-            BaseGraph = baseGraph,
-            MineGraph = mineGraph,
-            GraphDiff = graphDiff,
-            SemanticDiff = report,
-            ExtraWarnings = extraWarnings,
-        });
-    }
-    catch (Exception exception)
-    {
-        WriteError("生成 HTML 报告失败", exception);
-        return 2;
-    }
+        BaseAssetPath = basePath,
+        MineAssetPath = minePath,
+        BaseGraph = baseGraph,
+        MineGraph = mineGraph,
+        GraphDiff = graphDiff,
+        SemanticDiff = report,
+        ExtraWarnings = extraWarnings,
+    });
 
-    if (outputPath is not null)
-    {
-        try
-        {
-            var outputDirectory = Path.GetDirectoryName(outputPath);
-            if (!string.IsNullOrEmpty(outputDirectory) && !Directory.Exists(outputDirectory))
-                Directory.CreateDirectory(outputDirectory);
-
-            File.WriteAllText(outputPath, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        }
-        catch (Exception exception)
-        {
-            WriteError($"写入 HTML 报告文件失败 ({outputPath})", exception);
-            return 2;
-        }
-    }
-
-    if (!quiet)
-    {
-        var summaryLine = FormatGraphSummaryLine(graphDiff, baseGraph, mineGraph);
-        if (outputPath is not null)
-        {
-            Console.WriteLine($"报告已写入: {outputPath}");
-            Console.WriteLine(summaryLine);
-        }
-        else
-        {
-            // 无 --output 时 HTML 本体写 stdout（可重定向保存）；摘要/警告走 stderr，避免污染报告内容。
-            Console.Out.Write(html);
-            Console.Error.WriteLine(summaryLine);
-        }
-
-        foreach (var warning in degradationWarnings)
-            Console.Error.WriteLine($"警告: {warning}");
-
-        var parseWarningCount = baseGraph.Warnings.Count
-            + mineGraph.Warnings.Count
-            + (graphDiff?.Warnings.Count ?? 0);
-        if (parseWarningCount > 0)
-            Console.Error.WriteLine($"警告: 图提取/图 diff 共 {parseWarningCount} 条解析警告（详见 HTML 报告）。");
-    }
-
-    return report.HasChanges || (graphDiff?.HasChanges ?? false) ? 1 : 0;
+    return (html, graphDiff, baseGraph, mineGraph, degradationWarnings);
 }
 
 /// <summary>提取单侧图文档：独立 ParseWatchdog + 独立 try/catch，失败降级为 warning（不使命令失败）。</summary>
@@ -605,6 +654,148 @@ static string FormatGraphSummaryLine(
     // 两侧都支持时以对比侧（mine）统计为主；退化时用可用的一侧。
     var stats = mineGraph.IsSupported ? mineGraph.Stats : baseGraph.Stats;
     return $"图 diff: {stats.Graphs} 图 / {stats.Nodes} 节点 / {graphDiff.Summary.TotalChanges} 图变化";
+}
+
+/// <summary>
+/// --tortoise：TortoiseSVN/TortoiseGit 的 diff viewer 入口（生成完整 HTML 报告并用默认浏览器打开）。
+/// 报告固定写入 <c>%TEMP%\UAssetExporter\tortoise\&lt;base+mine 绝对路径 SHA256 前 8 位小写&gt;\diff.html</c>，
+/// 同一资产对重复运行覆盖同一路径；<c>UASSET_EXPORTER_DISABLE_GUI=1/true</c> 时只写文件不打开浏览器。
+/// 退出码：参数错误已由外层 RunDiff 按 2 返回；进入本函数后恒为 0（含无差异、图降级、打开失败、资产解析/报告生成失败）。
+/// </summary>
+static int RunTortoiseDiff(
+    string basePath,
+    string minePath,
+    EngineVersion ueVersion,
+    ExportOptions exportOptions,
+    IReadOnlyList<string> ignorePatterns,
+    bool ignorePayloads)
+{
+    var reportDirectory = GetTortoiseReportDirectory(basePath, minePath);
+    var reportPath = Path.Combine(reportDirectory, "diff.html");
+
+    string html;
+    try
+    {
+        Dictionary<string, object?> baseRoot;
+        using (var watchdog = new ParseWatchdog($"解析资产 {basePath}"))
+            baseRoot = ExportAsset(basePath, ueVersion, exportOptions);
+
+        Dictionary<string, object?> mineRoot;
+        using (var watchdog = new ParseWatchdog($"解析资产 {minePath}"))
+            mineRoot = ExportAsset(minePath, ueVersion, exportOptions);
+
+        // --tortoise 属报告模式：与 --format=html 一致地应用 --ignore 规则（Tortoise 不会传这些参数，手工场景可选）。
+        var report = DiffEngine.Compare(baseRoot, mineRoot, new DiffOptions
+        {
+            IgnorePatterns = ignorePatterns,
+            IgnorePayloads = ignorePayloads,
+        });
+
+        html = BuildHtmlReportContent(report, basePath, minePath, ueVersion).Html;
+    }
+    catch (Exception exception)
+    {
+        // 契约 §1：资产解析/报告生成级错误也按 0 处理——写 diff-error.txt 并尝试打开，不抛未捕获异常。
+        WriteTortoiseError(reportDirectory, reportPath, basePath, minePath, "生成 HTML 报告失败", exception);
+        return 0;
+    }
+
+    try
+    {
+        Directory.CreateDirectory(reportDirectory);
+        // UTF-8 无 BOM（与 --format=html 文件输出一致），file:// 直接打开。
+        File.WriteAllText(reportPath, html, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+    catch (Exception exception)
+    {
+        WriteTortoiseError(reportDirectory, reportPath, basePath, minePath, "写入 HTML 报告文件失败", exception);
+        return 0;
+    }
+
+    Console.WriteLine($"报告: {reportPath}");
+    OpenWithDefaultBrowser(reportPath);
+    return 0;
+}
+
+/// <summary>
+/// Tortoise 报告目录：<c>%TEMP%\UAssetExporter\tortoise\&lt;sha256(baseAbs+"\n"+mineAbs) 前 8 位小写&gt;</c>。
+/// 不含进程号等易变因素，保证同一资产对重复 diff 命中同一路径（覆盖旧报告，避免临时目录膨胀）。
+/// </summary>
+static string GetTortoiseReportDirectory(string basePath, string minePath)
+{
+    var seed = Path.GetFullPath(basePath) + "\n" + Path.GetFullPath(minePath);
+    var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(seed)))[..8].ToLowerInvariant();
+    return Path.Combine(Path.GetTempPath(), "UAssetExporter", "tortoise", hash);
+}
+
+/// <summary>
+/// --tortoise 失败兜底：错误摘要写入报告同目录 diff-error.txt 并尝试打开；本方法自身绝不抛异常。
+/// 写文件失败仅 stderr；打开失败仅 stderr（契约 §1）。
+/// </summary>
+static void WriteTortoiseError(
+    string reportDirectory,
+    string reportPath,
+    string basePath,
+    string minePath,
+    string stage,
+    Exception exception)
+{
+    var summary = stage + ": " + DescribeException(exception);
+    Console.Error.WriteLine($"错误: {summary}");
+    var errorPath = Path.Combine(reportDirectory, "diff-error.txt");
+
+    try
+    {
+        var content = new StringBuilder()
+            .AppendLine("UAssetExporter --tortoise 报告生成失败")
+            .AppendLine()
+            .AppendLine($"时间: {DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture)}")
+            .AppendLine($"Base: {basePath}")
+            .AppendLine($"Mine: {minePath}")
+            .AppendLine($"预期报告路径: {reportPath}")
+            .AppendLine()
+            .AppendLine("错误摘要:")
+            .AppendLine(summary)
+            .AppendLine()
+            .AppendLine("异常详情:")
+            .AppendLine(exception.ToString())
+            .ToString();
+
+        Directory.CreateDirectory(reportDirectory);
+        File.WriteAllText(errorPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+    catch (Exception writeException)
+    {
+        Console.Error.WriteLine($"警告: 写入错误详情失败 ({errorPath}): {DescribeException(writeException)}");
+        return;
+    }
+
+    Console.Error.WriteLine($"错误详情已写入: {errorPath}");
+    OpenWithDefaultBrowser(errorPath);
+}
+
+/// <summary>
+/// 用系统默认程序（浏览器）打开文件（契约 §1：ProcessStartInfo + UseShellExecute）。
+/// UASSET_EXPORTER_DISABLE_GUI=1/true 时不打开；打开失败只写 stderr 警告，不影响退出码。
+/// </summary>
+static void OpenWithDefaultBrowser(string filePath)
+{
+    if (IsExternalGuiDisabled())
+        return;
+
+    try
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = filePath,
+            UseShellExecute = true,
+        };
+        using var process = Process.Start(startInfo);
+    }
+    catch (Exception exception)
+    {
+        Console.Error.WriteLine($"警告: 打开默认浏览器失败: {DescribeException(exception)}");
+    }
 }
 
 static Dictionary<string, object?> ExportAsset(string assetPath, EngineVersion ueVersion, ExportOptions options)

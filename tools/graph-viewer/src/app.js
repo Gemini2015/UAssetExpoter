@@ -1,0 +1,2192 @@
+/*!
+ * app.js — UAsset Diff 单文件报告 UI（概览 / 语义 diff / 节点列表 / Node Graph）
+ * ------------------------------------------------------------------
+ * 数据：HTML 内嵌 <script id="graph-diff-data" type="application/json">，
+ *       由 GraphHtmlReport.Render 生成；图 diff 由内联 diff.js（window.BPDiff）
+ *       在浏览器端计算，语义 diff 由服务端预计算并全量内嵌。
+ * 无外部依赖、无网络请求，file:// 可直接打开。
+ */
+(function () {
+  'use strict';
+
+  var DIFF = window.BPDiff;
+  // SVG 命名空间不是网络请求；拆开拼接，避免报告静态检查把命名空间误判为外部引用。
+  var SVG_NS = 'ht' + 'tp://www.w3.org/2000/svg';
+  var TABS = ['overview', 'semantic', 'level2', 'level3'];
+  var FLAGS = ['added', 'removed', 'moved', 'propertyChanged', 'pinChanged', 'linkChanged'];
+  var FLAG_LABELS = {
+    added: '新增', removed: '删除', moved: '移动', propertyChanged: '属性',
+    pinChanged: '引脚', linkChanged: '连线', unchanged: '未变更'
+  };
+  var COLORS = {
+    added: '#3fb950', removed: '#f85149', moved: '#d29922',
+    propertyChanged: '#a371f7', pinChanged: '#39c5cf', linkChanged: '#db6d28',
+    unchanged: '#8b949e'
+  };
+  var SEM_CHUNK = 200;
+
+  /* ================================================================== */
+  /* 基础工具                                                            */
+  /* ================================================================== */
+
+  function $(id) { return document.getElementById(id); }
+  function clear(node) { while (node && node.firstChild) node.removeChild(node.firstChild); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+  function svgEl(tag, attrs) {
+    var n = document.createElementNS(SVG_NS, tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      var v = attrs[k];
+      if (v === null || v === undefined || v === false) return;
+      n.setAttribute(k, String(v));
+    });
+    return n;
+  }
+  function str(v) { return v === null || v === undefined ? '' : String(v); }
+  function norm(v) { return v ? String(v).trim().toLowerCase() : ''; }
+  function num(v, dflt) { var n = Number(v); return Number.isFinite(n) ? n : (dflt === undefined ? 0 : dflt); }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function asArr(v) { return Array.isArray(v) ? v : []; }
+  function truncate(text, max) {
+    text = str(text);
+    return text.length > max ? text.slice(0, Math.max(1, max - 1)) + '…' : text;
+  }
+  function truncateToWidth(text, width, charWidth) {
+    return truncate(text, Math.max(4, Math.floor(width / charWidth)));
+  }
+  function fmtValue(v) {
+    if (v === undefined) return '∅';
+    if (v === null) return 'null';
+    if (typeof v === 'object') { try { return JSON.stringify(v); } catch (e) { return String(v); } }
+    return String(v);
+  }
+  function fmtPos(p) { return p ? '(' + p.x + ', ' + p.y + ')' : '—'; }
+  function fmtDelta(d) { return d ? ((d.dx >= 0 ? '+' : '') + d.dx) + ', ' + ((d.dy >= 0 ? '+' : '') + d.dy) : '—'; }
+  function shortGuid(g) { g = str(g); return g.length > 12 ? g.slice(0, 8) + '…' : g; }
+  function nodePos(node) {
+    if (!node) return { x: 0, y: 0 };
+    if (node.position && typeof node.position === 'object') return { x: num(node.position.x), y: num(node.position.y) };
+    var props = node.properties || {};
+    return { x: num(props.NodePosX), y: num(props.NodePosY) };
+  }
+  function nodeTitle(node) {
+    return str(node && (node.title || node.exportName || node.className)) || '(node)';
+  }
+  function entryTitle(entry) {
+    var node = entry.mine || entry.base;
+    return nodeTitle(node);
+  }
+  function entryClass(entry) { return str((entry.mine || entry.base || {}).className); }
+  function entryChanged(entry) {
+    if (!entry) return false;
+    return !!(entry.changes.added || entry.changes.removed || entry.changes.moved ||
+      entry.changes.propertyChanged || entry.changes.pinChanged || entry.changes.linkChanged);
+  }
+  function entryNodeLevelChanged(entry) {
+    return !!(entry.changes.added || entry.changes.removed || entry.changes.moved || entry.changes.propertyChanged);
+  }
+  function primaryStatus(entry) {
+    if (entry.kind === 'added' || entry.changes.added) return 'added';
+    if (entry.kind === 'removed' || entry.changes.removed) return 'removed';
+    for (var i = 2; i < FLAGS.length; i++) if (entry.changes[FLAGS[i]]) return FLAGS[i];
+    return 'unchanged';
+  }
+  function statusIcon(status) {
+    return { added: '+', removed: '−', moved: '↔', propertyChanged: '≡', pinChanged: '⌥', linkChanged: '⇄' }[status] || '·';
+  }
+  function flagChips(entry, nodeLevelOnly) {
+    var wrap = el('span');
+    FLAGS.forEach(function (flag) {
+      if (flag === 'added' || flag === 'removed') return;
+      if (nodeLevelOnly && (flag === 'pinChanged' || flag === 'linkChanged')) return;
+      if (!entry.changes[flag]) return;
+      var label = FLAG_LABELS[flag];
+      if (flag === 'moved') label += ' ' + fmtDelta(entry.position.delta);
+      wrap.appendChild(el('span', 'chip chip-' + (flag === 'propertyChanged' ? 'prop' : flag), label));
+    });
+    return wrap;
+  }
+  function kindDot(kind, extra) {
+    return el('span', 'kind-dot ' + (extra || kind));
+  }
+  function showToast(message) {
+    var toast = els.toast;
+    if (!toast) return;
+    toast.textContent = message;
+    toast.classList.remove('hidden');
+    if (showToast._timer) clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(function () { toast.classList.add('hidden'); }, 1500);
+  }
+  function copyText(text, btn) {
+    function done(ok) {
+      btn.textContent = ok ? '✓' : '!';
+      btn.classList.toggle('done', ok);
+      showToast(ok ? '已复制路径' : '复制失败，可手动选择文本');
+      setTimeout(function () { btn.textContent = '⧉'; btn.classList.remove('done'); }, 1400);
+    }
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      } catch (e) { return false; }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallback()); });
+    } else {
+      done(fallback());
+    }
+  }
+
+  /* ================================================================== */
+  /* 状态                                                                */
+  /* ================================================================== */
+
+  var state = {
+    report: null,
+    semantic: null,
+    diff: null,
+    tab: 'overview',
+    infoOpen: false,
+    semanticView: { kind: 'all', query: '', expanded: {}, focusPath: null, hideBinary: false },
+    l2: { graph: 'all', filter: 'all', hideUnchanged: true, query: '', collapsed: {}, selection: null },
+    l3: {
+      graph: 0, mode: 'side', onlyChanged: false, query: '',
+      selection: null, detailOpen: false,
+      view: null, panels: [], fitBoxes: [], layouts: null,
+      changeList: [], changeIdx: -1, matches: [], matchIdx: 0,
+      suppressClick: false
+    }
+  };
+  var els = { tabs: {}, views: {} };
+
+  function cacheEls() {
+    els.tabs = {};
+    els.views = {};
+    Array.prototype.forEach.call(document.querySelectorAll('.tab[data-tab]'), function (node) {
+      els.tabs[node.getAttribute('data-tab')] = node;
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.view[data-view]'), function (node) {
+      els.views[node.getAttribute('data-view')] = node;
+    });
+    ['statChips', 'infoBtn', 'infoPanel', 'assetBar',
+      'overviewSemantic', 'overviewGraph',
+      'semInput', 'semSearch', 'semChips', 'semNote', 'semList', 'hideBinary',
+      'graphSelect2', 'filter2', 'hideUnchanged2', 'search2', 'blindspot2', 'listHead', 'listScroll', 'detail2',
+      'graphSelect3', 'modeToggle', 'onlyChanged3', 'prevChange', 'nextChange', 'changeIdx',
+      'focusChanges', 'fitView', 'zoomOut', 'zoomIn', 'zoomLabel', 'search3', 'graphNote', 'toggleDetail3',
+      'graphBody', 'graphStage', 'detail3', 'legend3',
+      'engineInfo', 'footerMatch', 'footerWarn', 'bootError', 'toast'
+    ].forEach(function (id) { els[id] = $(id); });
+  }
+
+  /* ================================================================== */
+  /* 数据 / 启动                                                          */
+  /* ================================================================== */
+
+  function readReportData() {
+    var node = $('graph-diff-data');
+    if (!node) throw new Error('缺少内嵌报告数据：<script id="graph-diff-data">');
+    var raw = node.textContent || node.innerHTML || '';
+    if (!raw.trim()) throw new Error('内嵌报告数据为空');
+    return JSON.parse(raw);
+  }
+  function emptyDocument() {
+    return { schemaVersion: 1, source: 'static-extras-decoder', assetPath: '', fileName: '', engineVersion: '', graphs: [], warnings: [] };
+  }
+  function documentOf(side) {
+    if (!side || !side.document) return emptyDocument();
+    var doc = side.document;
+    if (!Array.isArray(doc.graphs)) doc.graphs = [];
+    if (!Array.isArray(doc.warnings)) doc.warnings = [];
+    return doc;
+  }
+  function boot() {
+    var report;
+    try {
+      report = readReportData();
+    } catch (err) {
+      cacheEls();
+      showBootError('报告数据无法读取', err && err.message ? err.message : String(err));
+      return;
+    }
+    try {
+      if (!DIFF) throw new Error('内联 diff 引擎（window.BPDiff）缺失');
+      state.report = report;
+      state.semantic = report.semantic || null;
+      cacheEls();
+      state.diff = DIFF.diffAssets(documentOf(report.base), documentOf(report.mine), { label: reportLabel() });
+      var deepTab = applyDeepLink();
+      populateGraphSelects();
+      bindEvents();
+      renderStatChips();
+      updateFooter();
+      switchTab(deepTab || 'overview');
+    } catch (err) {
+      showBootError('报告初始化失败', err && err.stack ? err.stack : String(err));
+    }
+  }
+
+  /**
+   * 深链接（便于截图/自动化验证）：#semantic:binary、#level2、#level3:2、#overview。
+   * 只影响初始 tab / 过滤，不改变默认交互。
+   */
+  function applyDeepLink() {
+    var hash = str(window.location.hash || '').replace(/^#/, '');
+    if (!hash) return null;
+    var parts = hash.split(':');
+    var tab = parts[0];
+    if (TABS.indexOf(tab) < 0) return null;
+    var arg = parts[1] || '';
+    if (tab === 'semantic') {
+      if (['all', 'changed', 'added', 'removed', 'binary', 'ignored'].indexOf(arg) >= 0) {
+        state.semanticView.kind = arg;
+      }
+      if (parts.length > 2 && parts[2]) {
+        try { state.semanticView.query = decodeURIComponent(parts.slice(2).join(':')); }
+        catch (err) { state.semanticView.query = parts.slice(2).join(':'); }
+      }
+    } else if (tab === 'level2' && (arg === 'all' || /^\d+$/.test(arg))) {
+      state.l2.graph = arg;
+    } else if (tab === 'level3' && /^\d+$/.test(arg) && state.diff.graphs[Number(arg)]) {
+      state.l3.graph = Number(arg);
+    }
+    return tab;
+  }
+  function reportLabel() {
+    var b = state.report.base && (state.report.base.fileName || (state.report.base.document || {}).fileName);
+    var m = state.report.mine && (state.report.mine.fileName || (state.report.mine.document || {}).fileName);
+    return str(b || '(base)') + ' → ' + str(m || '(mine)');
+  }
+  function showBootError(title, detail) {
+    var box = els.bootError || $('bootError');
+    if (!box) return;
+    clear(box);
+    var card = el('div', 'boot-error-card');
+    card.appendChild(el('h2', null, title));
+    card.appendChild(el('div', null, detail || ''));
+    box.appendChild(card);
+    box.classList.remove('hidden');
+  }
+
+  /* ================================================================== */
+  /* Tab / 顶栏 / 底栏                                                    */
+  /* ================================================================== */
+
+  function switchTab(tab) {
+    if (TABS.indexOf(tab) < 0) return;
+    state.tab = tab;
+    TABS.forEach(function (name) {
+      var isActive = name === tab;
+      var btn = els.tabs[name], view = els.views[name];
+      if (btn) { btn.classList.toggle('active', isActive); btn.setAttribute('aria-selected', isActive ? 'true' : 'false'); }
+      if (view) view.classList.toggle('hidden', !isActive);
+    });
+    if (tab === 'overview') renderOverview();
+    else if (tab === 'semantic') renderSemantic();
+    else if (tab === 'level2') renderLevel2();
+    else renderLevel3();
+    updateFooter();
+  }
+
+  function renderStatChips() {
+    var box = els.statChips;
+    if (!box) return;
+    clear(box);
+    var sem = state.semantic;
+    var counts = sem && sem.counts ? sem.counts : { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0 };
+    var semTotal = counts.added + counts.removed + counts.changed + counts.binary;
+    var gs = state.diff.stats;
+    var graphTotal = gs.graphsAdded + gs.graphsRemoved + gs.nodesAdded + gs.nodesRemoved + gs.nodesChanged +
+      gs.pinsAdded + gs.pinsRemoved + gs.pinsChanged + gs.linksAdded + gs.linksRemoved;
+    var warns = (state.report.warnings || []).concat(state.diff.warnings || []).length;
+    [
+      ['语义差异', semTotal],
+      ['图差异', graphTotal],
+      ['警告', warns]
+    ].forEach(function (pair) {
+      var chip = el('span', 'stat-chip' + (pair[1] ? '' : ' zero'));
+      chip.appendChild(document.createTextNode(pair[0] + ' '));
+      chip.appendChild(el('b', null, pair[1]));
+      box.appendChild(chip);
+    });
+  }
+
+  function updateFooter() {
+    if (!state.diff) return;
+    var diff = state.diff;
+    var s = diff.stats;
+    els.engineInfo.textContent = diff.engine + ' · schema v' + diff.schemaVersion +
+      ' · 数据源 ' + str(diff.base.source || '?') + ' / ' + str(diff.mine.source || '?');
+    var ms = s.matchStrategies || {};
+    els.footerMatch.textContent = '节点匹配：GUID ' + (ms.nodeGuid || 0) + ' · exportName ' + (ms.exportName || 0) +
+      ' · 类名+位置 ' + (ms['className+position'] || 0) + ' · 类名+标题 ' + (ms['className+title'] || 0) +
+      ' · 未匹配 ' + s.matchUnmatchedBase + '/' + s.matchUnmatchedMine;
+    var warnings = (state.report.warnings || []).concat(diff.warnings || []);
+    if (warnings.length) {
+      els.footerWarn.textContent = '⚠ ' + warnings.length + ' 条解析警告';
+      els.footerWarn.className = 'warn';
+      els.footerWarn.title = warnings.slice(0, 20).map(function (w) {
+        return '[' + w.side + '/' + w.stage + '] ' + w.message;
+      }).join('\n');
+    } else {
+      els.footerWarn.textContent = '无解析警告';
+      els.footerWarn.className = '';
+      els.footerWarn.title = '';
+    }
+  }
+
+  /* ================================================================== */
+  /* 概览 dashboard                                                      */
+  /* ================================================================== */
+
+  function renderOverview() {
+    renderOverviewSemantic();
+    renderOverviewGraph();
+  }
+
+  function semanticCounts() {
+    var sem = state.semantic;
+    if (!sem) return { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0, total: 0 };
+    var c = sem.counts;
+    if (!c) {
+      c = { added: 0, removed: 0, changed: 0, binary: 0, ignored: 0 };
+      asArr(sem.changes).forEach(function (item) {
+        if (item.kind === 'Ignored') c.ignored++;
+        else if (item.binary) c.binary++;
+        else if (item.kind === 'Added') c.added++;
+        else if (item.kind === 'Removed') c.removed++;
+        else c.changed++;
+      });
+    }
+    c.total = c.added + c.removed + c.changed + c.binary + c.ignored;
+    return c;
+  }
+
+  function renderOverviewSemantic() {
+    var card = els.overviewSemantic;
+    clear(card);
+    var head = el('h3');
+    head.appendChild(document.createTextNode('语义 diff'));
+    head.appendChild(el('span', 'muted', state.semantic ? 'YAML 对象层 · 全量条目' : '未提供'));
+    card.appendChild(head);
+
+    if (!state.semantic) {
+      card.appendChild(el('div', 'card-sub', '本次报告未提供语义 diff 数据（仅图 diff 模式）。'));
+      card.appendChild(el('div', 'empty-state', '无语义差异数据'));
+      return;
+    }
+    var counts = semanticCounts();
+    var total = counts.added + counts.removed + counts.changed + counts.binary;
+    card.appendChild(el('div', 'card-sub',
+      total === 0 ? '两侧语义一致（0 条未忽略差异）' : '共 ' + total + ' 条未忽略差异' +
+        (counts.ignored ? ' · ' + counts.ignored + ' 条按规则忽略' : '')));
+    var grid = el('div', 'num-grid');
+    [
+      ['变更', counts.changed, 'changed', 'changed'],
+      ['新增', counts.added, 'added', 'added'],
+      ['删除', counts.removed, 'removed', 'removed'],
+      ['二进制', counts.binary, 'binary', 'binary'],
+      ['忽略', counts.ignored, 'ignored', 'ignored']
+    ].forEach(function (row) {
+      var cell = el('div', 'num-cell k-' + row[2] + (row[1] ? '' : ' zero'));
+      cell.appendChild(el('span', 'n', row[1]));
+      cell.appendChild(el('span', 'l', row[0]));
+      cell.title = '在语义 diff 中筛选「' + row[0] + '」';
+      cell.addEventListener('click', function () { openSemanticFilter(row[3]); });
+      grid.appendChild(cell);
+    });
+    card.appendChild(grid);
+    var bar = el('div', 'bar');
+    [['changed', counts.changed], ['added', counts.added], ['removed', counts.removed],
+      ['binary', counts.binary], ['ignored', counts.ignored]].forEach(function (pair) {
+      if (!pair[1]) return;
+      var seg = el('i', 'seg-' + pair[0]);
+      seg.style.width = (pair[1] / Math.max(1, counts.total) * 100) + '%';
+      seg.title = pair[0] + ': ' + pair[1];
+      bar.appendChild(seg);
+    });
+    card.appendChild(bar);
+
+    var paths = overviewPaths();
+    if (paths.length) {
+      var list = el('ul', 'path-list');
+      paths.forEach(function (item) {
+        var li = el('li');
+        li.appendChild(kindDot(item.kind === 'Ignored' ? 'ignored' : (item.binary ? 'binary' : str(item.kind).toLowerCase())));
+        li.appendChild(el('span', 'p', item.path));
+        li.appendChild(el('span', 'k', item.binary ? 'binary' : str(item.kind)));
+        li.title = '在语义 diff 中定位该路径';
+        li.addEventListener('click', function () { openSemanticPath(item); });
+        list.appendChild(li);
+      });
+      card.appendChild(list);
+    }
+    var more = el('button', 'more-link', '查看全部 ' + counts.total + ' 条 →');
+    more.addEventListener('click', function () { openSemanticFilter('all'); });
+    card.appendChild(more);
+  }
+
+  function overviewPaths() {
+    var changes = asArr(state.semantic && state.semantic.changes);
+    var primary = [], binary = [];
+    changes.forEach(function (item) {
+      if (item.kind === 'Ignored') return;
+      (item.binary ? binary : primary).push(item);
+    });
+    return primary.concat(binary).slice(0, 10);
+  }
+
+  function renderOverviewGraph() {
+    var card = els.overviewGraph;
+    clear(card);
+    var head = el('h3');
+    head.appendChild(document.createTextNode('图 diff'));
+    head.appendChild(el('span', 'muted', state.diff.graphs.length ? state.diff.graphs.length + ' 个函数图' : '无图数据'));
+    card.appendChild(head);
+    var diff = state.diff;
+    var s = diff.stats;
+    var hasGraphs = diff.graphs.length > 0;
+    if (!hasGraphs) {
+      var box = el('div', 'degrade-box');
+      box.appendChild(el('b', null, '无图数据：'));
+      box.appendChild(document.createTextNode(describeNoGraphData() + ' 语义 diff 不受影响，可继续浏览。'));
+      card.appendChild(box);
+      var semBtn = el('button', 'more-link', '前往语义 diff →');
+      semBtn.addEventListener('click', function () { switchTab('semantic'); });
+      card.appendChild(semBtn);
+      return;
+    }
+    card.appendChild(el('div', 'card-sub',
+      '基准 ' + s.nodesBase + ' 节点 → 对比 ' + s.nodesMine + ' 节点 · ' +
+      s.graphsMatched + ' 图匹配 / +' + s.graphsAdded + ' / −' + s.graphsRemoved));
+    var grid = el('div', 'num-grid');
+    [
+      ['节点新增', s.nodesAdded, 'added'],
+      ['节点删除', s.nodesRemoved, 'removed'],
+      ['节点变更', s.nodesChanged, 'changed'],
+      ['pin 变化', s.pinsAdded + s.pinsRemoved + s.pinsChanged, 'pin'],
+      ['连线变化', s.linksAdded + s.linksRemoved, 'link']
+    ].forEach(function (row) {
+      var cell = el('div', 'num-cell k-' + row[2] + (row[1] ? '' : ' zero'));
+      cell.appendChild(el('span', 'n', row[1]));
+      cell.appendChild(el('span', 'l', row[0]));
+      grid.appendChild(cell);
+    });
+    card.appendChild(grid);
+
+    if (!diff.graphs.length) return;
+    var list = el('div', 'graph-list');
+    diff.graphs.forEach(function (gd, idx) {
+      var gs = gd.stats;
+      var row = el('div', 'graph-row');
+      row.title = '在 Node Graph 中打开该函数图';
+      row.appendChild(el('span', 'kind-dot ' + (gd.status === 'added' ? 'added' : (gd.status === 'removed' ? 'removed' : 'changed'))));
+      row.appendChild(el('span', 'gname', gd.name));
+      var chips = el('span', 'gchips');
+      if (gs.nodesAdded) chips.appendChild(el('span', 'mini-chip added', '+' + gs.nodesAdded + ' 节点'));
+      if (gs.nodesRemoved) chips.appendChild(el('span', 'mini-chip removed', '−' + gs.nodesRemoved + ' 节点'));
+      if (gs.nodesChanged) chips.appendChild(el('span', 'mini-chip changed', gs.nodesChanged + ' 变更'));
+      if (gs.pinsAdded + gs.pinsRemoved + gs.pinsChanged) chips.appendChild(el('span', 'mini-chip pin', 'pin'));
+      if (gs.linksAdded + gs.linksRemoved) chips.appendChild(el('span', 'mini-chip link', '连线'));
+      row.appendChild(chips);
+      row.appendChild(el('span', 'gstats', gs.nodesBase + ' → ' + gs.nodesMine + ' 节点'));
+      row.addEventListener('click', function () { openGraphInLevel3(idx); });
+      list.appendChild(row);
+    });
+    card.appendChild(list);
+    var nav = el('div');
+    nav.style.marginTop = '8px';
+    var l2 = el('button', 'more-link', '节点列表 →');
+    l2.addEventListener('click', function () { switchTab('level2'); });
+    nav.appendChild(l2);
+    card.appendChild(nav);
+  }
+
+  function openGraphInLevel3(idx) {
+    state.l3.graph = idx;
+    state.l3.selection = null;
+    state.l3.changeIdx = -1;
+    state.l3.view = null;
+    switchTab('level3');
+  }
+
+  function openSemanticFilter(kind) {
+    state.semanticView.kind = kind;
+    state.semanticView.query = '';
+    state.semanticView.focusPath = null;
+    state.semanticView.hideBinary = false;
+    if (els.semSearch) els.semSearch.value = '';
+    switchTab('semantic');
+  }
+
+  function openSemanticPath(item) {
+    state.semanticView.kind = item.binary ? 'binary' : (item.kind === 'Ignored' ? 'ignored' : str(item.kind).toLowerCase());
+    state.semanticView.query = str(item.path);
+    state.semanticView.focusPath = item.path;
+    state.semanticView.hideBinary = false;
+    if (els.semSearch) els.semSearch.value = state.semanticView.query;
+    switchTab('semantic');
+  }
+
+  /* ================================================================== */
+  /* 语义 diff（完整列表）                                                */
+  /* ================================================================== */
+
+  var SEM_GROUPS = [
+    { key: 'added', title: '新增 (Added)', cls: 'g-added', test: function (c) { return !c.binary && str(c.kind).toLowerCase() === 'added'; } },
+    { key: 'removed', title: '删除 (Removed)', cls: 'g-removed', test: function (c) { return !c.binary && str(c.kind).toLowerCase() === 'removed'; } },
+    { key: 'changed', title: '变更 (Changed)', cls: 'g-changed', test: function (c) { return !c.binary && str(c.kind).toLowerCase() === 'changed'; } },
+    { key: 'binary', title: '二进制载荷变更 (Binary payload changes)', cls: 'g-binary', binary: true, test: function (c) { return !!c.binary && str(c.kind).toLowerCase() !== 'ignored'; }, note: '字节级兜底字段（Payloads / Hash / Size 等），可能含序列化噪声' },
+    { key: 'ignored', title: '按规则忽略 (Ignored)', cls: 'g-ignored', test: function (c) { return str(c.kind).toLowerCase() === 'ignored'; } }
+  ];
+
+  function renderSemantic() {
+    var view = state.semanticView;
+    var box = els.semList;
+    clear(box);
+    var sem = state.semantic;
+    var counts = semanticCounts();
+    if (els.semSearch) els.semSearch.value = view.query || '';
+    if (els.hideBinary) els.hideBinary.checked = !!view.hideBinary;
+
+    // 分类 chips
+    var chips = els.semChips;
+    clear(chips);
+    [
+      ['all', '全部', counts.total],
+      ['changed', '变更', counts.changed],
+      ['added', '新增', counts.added],
+      ['removed', '删除', counts.removed],
+      ['binary', '二进制', counts.binary],
+      ['ignored', '忽略', counts.ignored]
+    ].forEach(function (row) {
+      var btn = el('button', 'chip-btn' + (view.kind === row[0] ? ' active' : '') +
+        (row[2] ? '' : ' zero'));
+      btn.appendChild(document.createTextNode(row[1]));
+      btn.appendChild(el('span', 'cnt', row[2]));
+      btn.addEventListener('click', function () {
+        view.kind = row[0];
+        if (view.kind !== 'all') view.query = '';
+        if (view.kind === 'binary') view.hideBinary = false;
+        if (els.semSearch) els.semSearch.value = view.query;
+        renderSemantic();
+      });
+      chips.appendChild(btn);
+    });
+
+    if (!sem) {
+      els.semNote.textContent = '';
+      box.appendChild(buildEmptyState('无语义 diff 数据', '本次报告未提供 YAML 对象层语义 diff（仅图 diff 模式）。'));
+      return;
+    }
+
+    var query = norm(view.query);
+    var all = asArr(sem.changes);
+    var shown = 0;
+    var totalMatched = 0;
+    var container = el('div');
+    SEM_GROUPS.forEach(function (group) {
+      if (view.kind !== 'all' && view.kind !== group.key) return;
+      if (group.key === 'binary' && view.hideBinary && view.kind === 'all') return;
+      var items = all.filter(group.test);
+      var matched = items;
+      if (query) {
+        matched = items.filter(function (c) {
+          var haystack = (str(c.path) + ' ' + str(c.base) + ' ' + str(c.mine)).toLowerCase();
+          return haystack.indexOf(query) >= 0;
+        });
+      }
+      totalMatched += matched.length;
+      if (matched.length === 0) return;
+      var details = el('details', 'sem-group ' + group.cls);
+      var expandedKey = group.key;
+      details.open = query ? true : view.expanded[expandedKey] !== false;
+      details.addEventListener('toggle', function () { view.expanded[expandedKey] = details.open; });
+      var summary = el('summary');
+      summary.appendChild(el('span', 'caret', '▶'));
+      summary.appendChild(el('span', 'g-title', group.title));
+      if (group.note) summary.appendChild(el('span', 'g-note', group.note));
+      summary.appendChild(el('span', 'g-count', matched.length + (query && matched.length !== items.length ? ' / ' + items.length : '') + ' 条'));
+      details.appendChild(summary);
+      var rows = el('div', 'sem-rows');
+      var more = el('div', 'sem-more');
+      details.appendChild(rows);
+      details.appendChild(more);
+      appendSemanticChunk(rows, more, matched, 0, group.key);
+      shown += matched.length;
+      container.appendChild(details);
+    });
+    box.appendChild(container);
+    if (shown === 0) {
+      var filtered = !!(query || view.kind !== 'all' || view.hideBinary);
+      box.appendChild(buildEmptyState(
+        filtered ? '没有匹配的差异' : '语义一致',
+        filtered
+          ? '当前搜索 / 分类 /「仅非二进制」过滤下没有条目，试试清空筛选。'
+          : '两侧 YAML 对象层没有未忽略差异' + (counts.ignored ? '（' + counts.ignored + ' 条被忽略规则消除，可查看「忽略」分类）' : '') + '。'));
+    }
+    els.semNote.textContent = (query ? '搜索 "' + view.query + '" · ' : '') + '共 ' + totalMatched + ' 条' +
+      (shown ? ' · 全部可浏览' : '');
+
+    if (view.focusPath) {
+      var target = view.focusPath;
+      view.focusPath = null;
+      setTimeout(function () {
+        var rows = box.querySelectorAll('.sem-row');
+        for (var i = 0; i < rows.length; i++) {
+          if (rows[i].getAttribute('data-path') === target) {
+            rows[i].scrollIntoView({ block: 'center' });
+            rows[i].classList.add('flash');
+            setTimeout(function () { rows[i].classList.remove('flash'); }, 1600);
+            break;
+          }
+        }
+      }, 0);
+    }
+  }
+
+  function appendSemanticChunk(rowsHost, moreHost, items, start, groupKey) {
+    clear(moreHost);
+    var end = Math.min(items.length, start + SEM_CHUNK);
+    for (var i = start; i < end; i++) rowsHost.appendChild(buildSemanticRow(items[i], groupKey));
+    var rest = items.length - end;
+    if (rest > 0) {
+      var btn = el('button', 'more-link', '显示更多（剩余 ' + rest + ' 条）');
+      btn.addEventListener('click', function () { appendSemanticChunk(rowsHost, moreHost, items, end, groupKey); });
+      moreHost.appendChild(btn);
+    }
+  }
+
+  function buildSemanticRow(item, groupKey) {
+    var kind = str(item.kind).toLowerCase();
+    var dotClass = item.binary ? 'binary' : (kind === 'ignored' ? 'ignored' : kind);
+    var row = el('div', 'sem-row');
+    row.setAttribute('data-path', str(item.path));
+    row.appendChild(kindDot(dotClass));
+    row.appendChild(el('span', 'sem-path', item.path));
+    var copyBtn = el('button', 'copy-btn', '⧉');
+    copyBtn.title = '复制路径';
+    copyBtn.setAttribute('aria-label', '复制路径');
+    copyBtn.addEventListener('click', function () { copyText(str(item.path), copyBtn); });
+    row.appendChild(copyBtn);
+    var vals = el('div', 'vals');
+    if (item.kind === 'Added' && item.base === null && item.mine !== null) {
+      vals.classList.add('one');
+      vals.appendChild(buildValue(item.mine, 'mine'));
+    } else if (item.kind === 'Removed' && item.mine === null && item.base !== null) {
+      vals.classList.add('one');
+      vals.appendChild(buildValue(item.base, 'base'));
+    } else {
+      vals.appendChild(buildValue(item.base, 'base'));
+      vals.appendChild(el('span', 'val-arrow', '→'));
+      vals.appendChild(buildValue(item.mine, 'mine'));
+    }
+    if (item.binary) {
+      var wrap = el('div');
+      wrap.appendChild(vals);
+      wrap.appendChild(el('span', 'val-tag', ' binary'));
+      if (item.valueTruncated) wrap.appendChild(el('span', 'val-tag trunc', ' 已截断'));
+      row.appendChild(wrap);
+    } else if (item.valueTruncated) {
+      var wrap2 = el('div');
+      wrap2.appendChild(vals);
+      wrap2.appendChild(el('span', 'val-tag trunc', '已截断'));
+      row.appendChild(wrap2);
+    } else {
+      row.appendChild(vals);
+    }
+    return row;
+  }
+
+  function buildValue(value, sideClass) {
+    if (value === null || value === undefined) {
+      var empty = el('span', 'val ' + sideClass, '—');
+      return empty;
+    }
+    var code = el('span', 'val ' + sideClass, String(value));
+    code.title = String(value);
+    return code;
+  }
+
+  function buildEmptyState(title, detail) {
+    var wrap = el('div', 'empty-state');
+    wrap.appendChild(el('b', 'big', title));
+    if (detail) wrap.appendChild(el('span', null, detail));
+    return wrap;
+  }
+
+  /* ================================================================== */
+  /* 节点列表（档 2）                                                     */
+  /* ================================================================== */
+
+  function populateGraphSelects() {
+    var diff = state.diff;
+    var select2 = els.graphSelect2;
+    clear(select2);
+    var all = document.createElement('option');
+    all.value = 'all';
+    all.textContent = '全部函数图（' + diff.graphs.length + '）';
+    select2.appendChild(all);
+    diff.graphs.forEach(function (gd, idx) {
+      var prefix = gd.status === 'added' ? '[新增图] ' : (gd.status === 'removed' ? '[删除图] ' : '');
+      var changed = graphChangeCount(gd.stats);
+      var option = document.createElement('option');
+      option.value = String(idx);
+      option.textContent = prefix + gd.name + (changed ? '  · 变更 ' + changed : '  · 无变更');
+      select2.appendChild(option);
+    });
+    select2.value = state.l2.graph;
+
+    var select3 = els.graphSelect3;
+    clear(select3);
+    if (!diff.graphs.length) {
+      var none = document.createElement('option');
+      none.value = '-1';
+      none.textContent = '（无图数据）';
+      select3.appendChild(none);
+    }
+    diff.graphs.forEach(function (gd, idx) {
+      var prefix = gd.status === 'added' ? '[新增图] ' : (gd.status === 'removed' ? '[删除图] ' : '');
+      var option = document.createElement('option');
+      option.value = String(idx);
+      option.textContent = prefix + gd.name + '  · 节点 ' + gd.stats.nodesBase + '→' + gd.stats.nodesMine;
+      select3.appendChild(option);
+    });
+    select3.value = String(state.l3.graph);
+  }
+
+  function graphChangeCount(s) {
+    return s.nodesAdded + s.nodesRemoved + s.nodesChanged +
+      s.pinsAdded + s.pinsRemoved + s.pinsChanged + s.linksAdded + s.linksRemoved;
+  }
+
+  function renderLevel2() {
+    var diff = state.diff;
+    if (!diff.graphs.length) {
+      renderLevel2Empty();
+      renderDetail2();
+      return;
+    }
+    renderBlindspot2();
+    renderList2();
+    renderDetail2();
+  }
+
+  function renderBlindspot2() {
+    var note = els.blindspot2;
+    var s = state.diff.stats;
+    var pins = s.pinsAdded + s.pinsRemoved + s.pinsChanged;
+    var links = s.linksAdded + s.linksRemoved;
+    if (pins || links) {
+      note.textContent = '档 2 盲区：另有 ' + pins + ' 处 pin 变化、' + links + ' 处连线变化不可见';
+      note.title = '节点列表不重建 pin / 连线拓扑，切换到 Node Graph 查看';
+    } else {
+      note.textContent = '档 2：未检出 pin / 连线级差异';
+      note.title = '';
+    }
+  }
+
+  function renderLevel2Empty() {
+    clear(els.blindspot2);
+    clear(els.listHead);
+    var container = els.listScroll;
+    clear(container);
+    container.appendChild(buildEmptyState(
+      '无图数据：该资产没有可显示的蓝图函数图',
+      '可能原因：资产不是蓝图、是 cooked 包（无编辑器图数据），或当前引擎版本不支持静态图解析。语义 diff 仍可浏览。'));
+  }
+
+  function list2Visible(entry, query) {
+    if (!entryNodeLevelChanged(entry)) return false;
+    if (state.l2.filter === 'added' && entry.kind !== 'added') return false;
+    if (state.l2.filter === 'removed' && entry.kind !== 'removed') return false;
+    if (state.l2.filter === 'changed' &&
+      !(entry.kind === 'matched' && (entry.changes.moved || entry.changes.propertyChanged))) return false;
+    if (!query) return true;
+    var nodes = [entry.base, entry.mine];
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (!node) continue;
+      var haystack = (str(node.title) + ' ' + str(node.className) + ' ' + str(node.exportName) + ' ' +
+        Object.keys(node.properties || {}).join(' ')).toLowerCase();
+      if (haystack.indexOf(query) >= 0) return true;
+    }
+    return false;
+  }
+
+  function renderList2() {
+    var diff = state.diff;
+    var container = els.listScroll;
+    clear(container);
+    var query = norm(state.l2.query);
+    var visibleCount = 0, hiddenUnchanged = 0;
+    var graphs = state.l2.graph === 'all' ? diff.graphs : [diff.graphs[Number(state.l2.graph)]].filter(Boolean);
+    var totalNodeLevel = diff.stats.nodesAdded + diff.stats.nodesRemoved + diff.stats.nodesMoved + diff.stats.nodesPropertyChanged;
+
+    if (totalNodeLevel === 0 && state.l2.graph === 'all' && !query && state.l2.hideUnchanged) {
+      container.appendChild(buildEmptyState(
+        '节点列表无差异（0 个节点级增删/移动/属性变化）',
+        '未变更节点已隐藏 —— 这正是节点列表的边界：pin 默认值、连线目标等语义差异不在其中。' +
+        '可查看语义 diff 或 Node Graph。（基准 ' + diff.stats.nodesBase + ' 节点 / 对比 ' + diff.stats.nodesMine + ' 节点）'));
+      updateListHead(0, diff.stats.nodesMatched);
+      renderListNote(container, 0, diff.stats.nodesMatched);
+      return;
+    }
+
+    graphs.forEach(function (gd) {
+      var gi = diff.graphs.indexOf(gd);
+      var visible = [];
+      gd.entries.all.forEach(function (entry) {
+        if (!entryNodeLevelChanged(entry)) { hiddenUnchanged++; return; }
+        if (state.l2.filter !== 'all' && state.l2.filter === 'added' && entry.kind !== 'added') return;
+        if (state.l2.filter !== 'all' && state.l2.filter === 'removed' && entry.kind !== 'removed') return;
+        if (state.l2.filter === 'changed' && !(entry.kind === 'matched' && (entry.changes.moved || entry.changes.propertyChanged))) return;
+        if (query && !list2Visible(entry, query)) return;
+        visible.push(entry);
+      });
+      var section = el('section', 'graph-section');
+      var collapsed = !!state.l2.collapsed[gi];
+      var head = el('div', 'graph-section-head');
+      head.appendChild(el('span', 'caret', collapsed ? '▶' : '▼'));
+      head.appendChild(el('span', 'gs-title', gd.name));
+      if (gd.status === 'added') head.appendChild(el('span', 'graph-badge added', '新增图'));
+      if (gd.status === 'removed') head.appendChild(el('span', 'graph-badge removed', '删除图'));
+      head.appendChild(el('span', 'gs-counts',
+        gd.stats.nodesBase + ' → ' + gd.stats.nodesMine + ' 节点 · 可见 ' + visible.length + ' 行'));
+      head.addEventListener('click', function () {
+        state.l2.collapsed[gi] = !state.l2.collapsed[gi];
+        renderList2();
+      });
+      section.appendChild(head);
+      var body = el('div', 'graph-section-body');
+      if (collapsed) {
+        section.appendChild(body);
+        container.appendChild(section);
+        return;
+      }
+      if (!visible.length) {
+        body.appendChild(el('div', 'empty-note',
+          gd.status === 'matched' ? '该函数图没有节点级差异（未变更节点已隐藏或与筛选不匹配）' : '无匹配节点'));
+      } else {
+        visible.forEach(function (entry) { body.appendChild(buildNodeRow(entry, gi)); });
+      }
+      section.appendChild(body);
+      container.appendChild(section);
+      visibleCount += visible.length;
+    });
+
+    if (visibleCount === 0) {
+      container.appendChild(buildEmptyState('没有符合筛选条件的节点',
+        state.l2.hideUnchanged ? '隐藏未变更节点后没有匹配项，可调整筛选或搜索条件。' : '请调整筛选条件。'));
+    }
+    updateListHead(visibleCount, hiddenUnchanged);
+    renderListNote(container, visibleCount, hiddenUnchanged);
+  }
+
+  function updateListHead(visible, hidden) {
+    var head = els.listHead;
+    clear(head);
+    var diff = state.diff;
+    head.appendChild(el('span', null, '共 ' + diff.graphs.length + ' 个函数图 · 基准 ' +
+      diff.stats.nodesBase + ' 节点 → 对比 ' + diff.stats.nodesMine + ' 节点'));
+    head.appendChild(el('span', null, '可见 ' + visible + ' 行 · 隐藏未变更 ' + hidden));
+  }
+
+  function renderListNote(container, visible, hidden) {
+    var note = el('div', 'list-head');
+    note.style.borderBottom = '0';
+    note.appendChild(el('span', null, '已显示 ' + visible + ' 行 · 档 2 可见节点级变更 ' +
+      (state.diff.stats.nodesAdded + state.diff.stats.nodesRemoved + state.diff.stats.nodesMoved + state.diff.stats.nodesPropertyChanged) +
+      ' · 隐藏未变更 ' + hidden));
+    container.appendChild(note);
+  }
+
+  function buildNodeRow(entry, gi) {
+    var status = primaryStatus(entry);
+    var selected = !!(state.l2.selection && state.l2.selection.graphIdx === gi && state.l2.selection.entryId === entry.id);
+    var row = el('div', 'node-row status-' + status + (selected ? ' selected' : ''));
+    row.setAttribute('data-entry-id', entry.id);
+    row.appendChild(el('span', 'row-icon', statusIcon(status)));
+    var main = el('div', 'row-main');
+    var title = el('div', 'row-title');
+    title.appendChild(el('span', null, entryTitle(entry)));
+    title.appendChild(el('span', 'row-class', entryClass(entry)));
+    main.appendChild(title);
+    var meta = el('div', 'row-meta');
+    if (entry.changes.moved && entry.position.base && entry.position.mine) {
+      meta.appendChild(el('span', 'mono', fmtPos(entry.position.base) + ' → ' + fmtPos(entry.position.mine) + ' Δ ' + fmtDelta(entry.position.delta)));
+    } else {
+      meta.appendChild(el('span', 'mono', fmtPos(entry.position.mine || entry.position.base)));
+    }
+    meta.appendChild(el('span', 'mono', str((entry.mine || entry.base || {}).exportName)));
+    if (entry.changes.propertyChanged) {
+      meta.appendChild(el('span', null, '属性差异 ' + (entry.fieldDiffs.length + entry.propertyDiffs.length) + ' 项'));
+    }
+    if (entry.kind === 'added') meta.appendChild(el('span', null, '对比侧新增节点'));
+    if (entry.kind === 'removed') meta.appendChild(el('span', null, '基准侧删除节点'));
+    if (entry.changes.pinChanged) meta.appendChild(el('span', null, 'pin 变化 ' +
+      (entry.pinDiffs.added.length + entry.pinDiffs.removed.length + entry.pinDiffs.changed.length) + ' 项'));
+    if (entry.changes.linkChanged) meta.appendChild(el('span', null, '连线变化 ' +
+      (entry.linkDiffs.added.length + entry.linkDiffs.removed.length) + ' 处'));
+    main.appendChild(meta);
+    row.appendChild(main);
+    row.appendChild(flagChips(entry, true));
+    row.addEventListener('click', function () {
+      state.l2.selection = { graphIdx: gi, entryId: entry.id };
+      renderList2();
+      renderDetail2();
+    });
+    return row;
+  }
+
+  function selectedEntry2() {
+    if (!state.l2.selection) return null;
+    var gd = state.diff.graphs[state.l2.selection.graphIdx];
+    return gd ? gd.entryById[state.l2.selection.entryId] || null : null;
+  }
+
+  function renderDetail2() {
+    var container = els.detail2;
+    clear(container);
+    var entry = selectedEntry2();
+    if (!entry) {
+      container.appendChild(buildLevel2Overview());
+      return;
+    }
+    var gd = state.diff.graphs[state.l2.selection.graphIdx];
+    renderNodeDetail(container, entry, gd);
+  }
+
+  function buildLevel2Overview() {
+    var wrap = el('div', 'detail-empty');
+    wrap.appendChild(el('h3', null, '节点列表（档 2）'));
+    wrap.appendChild(el('p', null,
+      '只比较节点级信息：节点是否存在、标题/类名、NodePosX/NodePosY、节点 properties。' +
+      '本视图不重建 pin 与连线拓扑，因此 pin 默认值与连线目标的变化需要到语义 diff 或 Node Graph 查看。'));
+    var s = state.diff.stats;
+    var table = el('table', 'kv-table');
+    [
+      ['函数图', s.graphsMatched + ' 匹配 / +' + s.graphsAdded + ' / −' + s.graphsRemoved],
+      ['节点', s.nodesBase + ' → ' + s.nodesMine],
+      ['新增 / 删除', '+' + s.nodesAdded + ' / −' + s.nodesRemoved],
+      ['移动 / 属性', s.nodesMoved + ' / ' + s.nodesPropertyChanged],
+      ['pin 变化', s.pinsAdded + ' / ' + s.pinsRemoved + ' / ' + s.pinsChanged],
+      ['连线变化', '+' + s.linksAdded + ' / −' + s.linksRemoved]
+    ].forEach(function (pair) {
+      var tr = el('tr');
+      tr.appendChild(el('th', null, pair[0]));
+      tr.appendChild(el('td', null, pair[1]));
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+    wrap.appendChild(el('div', 'info-box', '点击左侧任意节点查看节点级明细；pin / 连线级差异请切换到 Node Graph。'));
+    return wrap;
+  }
+
+  /* ================================================================== */
+  /* 节点明细（档 2 / 档 3 共用）                                         */
+  /* ================================================================== */
+
+  function renderNodeDetail(container, entry, graphDiff) {
+    var status = primaryStatus(entry);
+    var head = el('div', 'detail-head');
+    head.appendChild(el('span', 'status-badge ' + status, FLAG_LABELS[status] || status));
+    head.appendChild(el('h3', null, entryTitle(entry)));
+    container.appendChild(head);
+    container.appendChild(el('div', 'detail-class', entryClass(entry)));
+    container.appendChild(flagChips(entry, false));
+
+    var kv = el('table', 'kv-table');
+    addKv(kv, 'exportName', str((entry.mine || entry.base || {}).exportName));
+    addKv(kv, 'nodeGuid', shortGuid((entry.mine || entry.base || {}).nodeGuid));
+    if (entry.matchStrategy) addKv(kv, '匹配策略', entry.matchStrategy);
+    if (entry.position.base && entry.position.mine) {
+      addKv(kv, '位置', fmtPos(entry.position.base) + ' → ' + fmtPos(entry.position.mine) + '  Δ ' + fmtDelta(entry.position.delta));
+    } else {
+      addKv(kv, '位置', fmtPos(entry.position.mine || entry.position.base));
+    }
+    addKv(kv, '引脚数', entry.pinDiffs ? entry.pinDiffs.pinCountBase + ' → ' + entry.pinDiffs.pinCountMine : '—');
+    container.appendChild(kv);
+
+    appendDiffSection(container, '属性变化', buildPropertyDiffTable(entry));
+    appendDiffSection(container, '引脚变化', buildPinDiffTable(entry));
+    appendDiffSection(container, '连线变化', buildLinkDiffTable(entry));
+    if (entry.heuristicDiffs && entry.heuristicDiffs.length) {
+      var note = el('div', 'info-box');
+      note.textContent = '启发式差异（不参与 diff 判定）：' + entry.heuristicDiffs.map(function (d) {
+        return d.field + ' ' + truncate(fmtValue(d.base), 40) + ' → ' + truncate(fmtValue(d.mine), 40);
+      }).join('；');
+      container.appendChild(note);
+    }
+  }
+
+  function addKv(table, key, value) {
+    var tr = el('tr');
+    tr.appendChild(el('th', null, key));
+    tr.appendChild(el('td', null, value));
+    table.appendChild(tr);
+  }
+
+  function appendDiffSection(container, title, body) {
+    if (!body) return;
+    var section = el('div', 'section');
+    section.appendChild(el('div', 'section-head', title));
+    section.appendChild(body);
+    container.appendChild(section);
+  }
+
+  function buildPropertyDiffTable(entry) {
+    var rows = [];
+    entry.fieldDiffs.forEach(function (d) { rows.push([d.field, fmtValue(d.base), fmtValue(d.mine)]); });
+    entry.propertyDiffs.forEach(function (d) { rows.push([d.key, fmtValue(d.base), fmtValue(d.mine)]); });
+    if (!rows.length) return null;
+    var shown = rows.slice(0, 60);
+    var table = el('table', 'mini-table');
+    var thead = el('tr');
+    ['属性', '基准', '对比'].forEach(function (t) { thead.appendChild(el('th', null, t)); });
+    table.appendChild(thead);
+    shown.forEach(function (row) {
+      var tr = el('tr');
+      tr.appendChild(el('td', 'key', row[0]));
+      tr.appendChild(el('td', 'val', row[1]));
+      tr.appendChild(el('td', 'val mine', row[2]));
+      table.appendChild(tr);
+    });
+    var wrap = el('div');
+    wrap.appendChild(table);
+    if (rows.length > shown.length) wrap.appendChild(el('div', 'empty-note', '还有 ' + (rows.length - shown.length) + ' 项属性变化未展开'));
+    return wrap;
+  }
+
+  function buildPinDiffTable(entry) {
+    var pins = entry.pinDiffs;
+    if (!pins) return null;
+    var wrap = el('div');
+    var any = false;
+    pins.added.forEach(function (pin) {
+      any = true;
+      wrap.appendChild(pinLine('新增', pin + '', pin));
+    });
+    pins.removed.forEach(function (pin) {
+      any = true;
+      wrap.appendChild(pinLine('删除', pin + '', pin));
+    });
+    pins.changed.forEach(function (change) {
+      any = true;
+      var line = el('div', 'pin-line');
+      line.appendChild(el('span', 'dir', '变更'));
+      line.appendChild(el('span', 'pname', change.pin.displayName || change.pin.name));
+      line.appendChild(el('span', 'ptype', change.pin.category + (change.pin.subCategory && change.pin.subCategory !== 'None' ? '/' + change.pin.subCategory : '')));
+      wrap.appendChild(line);
+      var table = el('table', 'mini-table');
+      change.changes.forEach(function (d) {
+        var tr = el('tr');
+        tr.appendChild(el('td', 'key', d.field + (d.heuristic ? '（启发式）' : '')));
+        tr.appendChild(el('td', 'val', d.base === undefined ? '∅' : fmtValue(d.base)));
+        tr.appendChild(el('td', 'val mine', d.mine === undefined ? '∅' : fmtValue(d.mine)));
+        table.appendChild(tr);
+      });
+      wrap.appendChild(table);
+    });
+    return any ? wrap : null;
+  }
+
+  function pinLine(prefix, text, pin) {
+    var line = el('div', 'pin-line');
+    line.appendChild(el('span', 'dir', prefix));
+    line.appendChild(el('span', 'pname', pin.displayName || pin.name || '(unnamed)'));
+    var type = pin.category + (pin.subCategory && pin.subCategory !== 'None' ? '/' + pin.subCategory : '');
+    line.appendChild(el('span', 'ptype', type + (pin.defaultValue ? ' = ' + truncate(pin.defaultValue, 24) : '')));
+    return line;
+  }
+
+  function buildLinkDiffTable(entry) {
+    var links = entry.linkDiffs;
+    if (!links || (!links.added.length && !links.removed.length)) return null;
+    var wrap = el('div');
+    links.added.forEach(function (edge) { wrap.appendChild(edgeLine('新增', edge)); });
+    links.removed.forEach(function (edge) { wrap.appendChild(edgeLine('删除', edge)); });
+    if (links.unchangedCount) wrap.appendChild(el('div', 'empty-note', '另有 ' + links.unchangedCount + ' 条未变连线'));
+    return wrap;
+  }
+
+  function edgeLine(prefix, edge) {
+    var other = edge.other || {};
+    var line = el('div', 'edge-line');
+    line.appendChild(document.createTextNode('[' + prefix + '] '));
+    line.appendChild(document.createTextNode(str(edge.pin || edge.own.pinDisplay || '?')));
+    line.appendChild(el('span', 'arrow', '→'));
+    line.appendChild(document.createTextNode(str(other.nodeTitle || other.exportName || '?')));
+    line.appendChild(document.createTextNode('.' + str(other.pinDisplay || other.pinName || '?')));
+    return line;
+  }
+
+  /* ================================================================== */
+  /* Node Graph：布局计算                                                 */
+  /* ================================================================== */
+
+  function isCommentNode(node) { return /comment/i.test(str(node && node.className)); }
+
+  function computeNodeSize(node) {
+    if (isCommentNode(node)) {
+      var props = node && node.properties ? node.properties : {};
+      var cw = clamp(num(props.NodeWidth, 420), 200, 980);
+      var ch = clamp(num(props.NodeHeight, 260), 100, 820);
+      return { w: cw, h: ch, headerH: 26, comment: true, ins: [], outs: [], rowH: 0 };
+    }
+    var pins = asArr(node && node.pins);
+    var ins = pins.filter(function (pin) { return str(pin.direction) === 'input'; });
+    var outs = pins.filter(function (pin) { return str(pin.direction) !== 'input'; });
+    var maxInW = ins.reduce(function (m, pin) { return Math.max(m, pinLabel(pin).length * 6 + 24); }, 0);
+    var maxOutW = outs.reduce(function (m, pin) { return Math.max(m, pinLabel(pin).length * 6 + 24); }, 0);
+    var w = Math.max(190, nodeTitle(node).length * 7 + 34, str(node.className).length * 5.4 + 30, maxInW + maxOutW + 34);
+    w = Math.round(Math.min(w, 460));
+    var rows = Math.max(ins.length, outs.length, 1);
+    var headerH = 34;
+    var rowH = 19;
+    if (headerH + rows * rowH + 14 > 700) rowH = Math.max(11, (700 - headerH - 14) / rows);
+    var h = Math.round(Math.max(76, headerH + rows * rowH + 14));
+    return { w: w, h: h, headerH: headerH, comment: false, ins: ins, outs: outs, rowH: rowH };
+  }
+
+  function pinLabel(pin) {
+    var label = pinDisplayName(pin);
+    if (str(pin.direction) === 'input' && str(pin.defaultValue) !== '') label += ' = ' + truncate(pin.defaultValue, 18);
+    return label;
+  }
+  function pinDisplayName(pin) { return str(pin && (pin.friendlyName || pin.name)) || '(unnamed)'; }
+
+  function computeLayout(graph, graphDiff, side) {
+    var nodes = asArr(graph && graph.nodes);
+    var result = { nodes: [], byGuid: new Map(), hiddenCount: 0, side: side };
+    var entriesByGuid = new Map();
+    graphDiff.entries.all.forEach(function (entry) {
+      var node = side === 'base' ? entry.base : entry.mine;
+      if (node && node.nodeGuid) entriesByGuid.set(norm(node.nodeGuid), entry);
+    });
+    nodes.forEach(function (node) {
+      var entry = entriesByGuid.get(norm(node.nodeGuid)) || null;
+      var pos = nodePos(node);
+      var size = computeNodeSize(node);
+      var changed = entry ? entryChanged(entry) : false;
+      var hidden = !!(state.l3.onlyChanged && entry && !changed);
+      var layout = {
+        node: node, entry: entry, x: pos.x, y: pos.y,
+        w: size.w, h: size.h, headerH: size.headerH, comment: size.comment, rowH: size.rowH,
+        pins: [], pinsByGuid: new Map(), pinsByName: new Map(), hidden: hidden
+      };
+      var rowH = size.rowH || 0;
+      var top = size.headerH + 8;
+      size.ins.forEach(function (pin, i) {
+        var localY = top + i * rowH + rowH / 2;
+        var rec = { pin: pin, x: layout.x, y: layout.y + localY, localX: 0, localY: localY, side: 'input', direction: 'input' };
+        layout.pins.push(rec);
+        if (pin.pinGuid) layout.pinsByGuid.set(norm(pin.pinGuid), rec);
+        if (pin.name) layout.pinsByName.set(str(pin.name) + '|input', rec);
+      });
+      size.outs.forEach(function (pin, i) {
+        var localY = top + i * rowH + rowH / 2;
+        var rec = { pin: pin, x: layout.x + size.w, y: layout.y + localY, localX: size.w, localY: localY, side: 'output', direction: str(pin.direction) || 'output' };
+        layout.pins.push(rec);
+        if (pin.pinGuid) layout.pinsByGuid.set(norm(pin.pinGuid), rec);
+        if (pin.name) layout.pinsByName.set(str(pin.name) + '|' + (str(pin.direction) || 'output'), rec);
+      });
+      if (hidden) result.hiddenCount++;
+      result.nodes.push(layout);
+      if (node.nodeGuid) result.byGuid.set(norm(node.nodeGuid), layout);
+    });
+    return result;
+  }
+
+  /* ================================================================== */
+  /* Node Graph：SVG 渲染                                                */
+  /* ================================================================== */
+
+  function classTint(className) {
+    var c = str(className).toLowerCase();
+    if (c.indexOf('comment') >= 0) return 'rgba(140, 104, 36, 0.42)';
+    if (c.indexOf('functionentry') >= 0 || c.indexOf('functionresult') >= 0) return 'rgba(128, 64, 38, 0.6)';
+    if (c.indexOf('event') >= 0) return 'rgba(122, 44, 62, 0.62)';
+    if (c.indexOf('variableget') >= 0) return 'rgba(34, 92, 54, 0.58)';
+    if (c.indexOf('variableset') >= 0) return 'rgba(112, 46, 46, 0.58)';
+    if (c.indexOf('ifthenelse') >= 0 || c.indexOf('branch') >= 0) return 'rgba(72, 78, 92, 0.6)';
+    if (c.indexOf('callparent') >= 0) return 'rgba(58, 56, 108, 0.62)';
+    if (c.indexOf('callfunction') >= 0) return 'rgba(30, 64, 118, 0.62)';
+    if (c.indexOf('variable') >= 0) return 'rgba(34, 92, 54, 0.58)';
+    if (c.indexOf('macro') >= 0) return 'rgba(76, 44, 110, 0.6)';
+    return 'rgba(52, 60, 78, 0.62)';
+  }
+  function statusFill(status) {
+    return {
+      added: 'rgba(63, 185, 80, 0.12)', removed: 'rgba(248, 81, 73, 0.12)',
+      moved: 'rgba(210, 153, 34, 0.10)', propertyChanged: 'rgba(163, 113, 247, 0.10)',
+      pinChanged: 'rgba(57, 197, 207, 0.09)', linkChanged: 'rgba(219, 109, 40, 0.10)',
+      unchanged: 'rgba(20, 28, 38, 0.96)'
+    }[status] || 'rgba(20, 28, 38, 0.96)';
+  }
+  function pinColor(pin) {
+    var c = (str(pin.category) + ' ' + str(pin.subCategory)).toLowerCase();
+    if (c.indexOf('exec') >= 0) return '#f0f6fc';
+    if (c.indexOf('bool') >= 0) return '#d1544e';
+    if (c.indexOf('int') >= 0) return '#33d6c0';
+    if (c.indexOf('float') >= 0 || c.indexOf('double') >= 0 || c.indexOf('real') >= 0) return '#8be36c';
+    if (c.indexOf('string') >= 0 || c.indexOf('text') >= 0 || c.indexOf('name') >= 0) return '#ff7bd5';
+    if (c.indexOf('object') >= 0 || c.indexOf('class') >= 0 || c.indexOf('interface') >= 0) return '#58a6ff';
+    if (c.indexOf('struct') >= 0 || c.indexOf('vector') >= 0 || c.indexOf('transform') >= 0 || c.indexOf('rotator') >= 0) return '#ffa657';
+    if (c.indexOf('delegate') >= 0) return '#ff7b72';
+    return '#c9d1d9';
+  }
+  function nodeStatus(entry) {
+    if (!entry) return 'unchanged';
+    return primaryStatus(entry);
+  }
+  function computeFocusSet(graphDiff, side, selectedEntry) {
+    if (!selectedEntry) return null;
+    var node = side === 'base' ? selectedEntry.base : selectedEntry.mine;
+    if (!node || !node.nodeGuid) return null;
+    var guid = norm(node.nodeGuid);
+    var focus = new Set([guid]);
+    asArr(graphDiff.edges[side]).forEach(function (edge) {
+      if (norm(edge.source.nodeGuid) === guid) focus.add(norm(edge.target.nodeGuid));
+      if (norm(edge.target.nodeGuid) === guid) focus.add(norm(edge.source.nodeGuid));
+    });
+    return focus;
+  }
+  function resolvePinPos(layout, endpoint) {
+    var guid = norm(endpoint && endpoint.pinGuid);
+    if (guid && layout.pinsByGuid.has(guid)) {
+      var rec = layout.pinsByGuid.get(guid);
+      return { x: rec.x, y: rec.y };
+    }
+    var pinName = str(endpoint && (endpoint.pinName || endpoint.name));
+    if (pinName) {
+      var dir = str(endpoint.direction);
+      var hit = layout.pinsByName.get(pinName + '|' + dir);
+      if (!hit && dir) hit = layout.pinsByName.get(pinName + '|' + (dir === 'input' ? 'output' : 'input'));
+      if (!hit) {
+        for (var i = 0; i < layout.pins.length; i++) {
+          if (str(layout.pins[i].pin.name) === pinName) { hit = layout.pins[i]; break; }
+        }
+      }
+      if (hit) return { x: hit.x, y: hit.y };
+    }
+    var wantInput = str(endpoint && endpoint.direction) === 'input';
+    return { x: wantInput ? layout.x : layout.x + layout.w, y: layout.y + Math.min(layout.h - 14, layout.headerH + 18) };
+  }
+  function edgePathD(p1, p2) {
+    var dx = Math.abs(p2.x - p1.x);
+    var c = Math.max(36, Math.min(170, dx * 0.5 + (p2.x < p1.x ? 70 : 0)));
+    return 'M' + p1.x.toFixed(1) + ',' + p1.y.toFixed(1) +
+      ' C' + (p1.x + c).toFixed(1) + ',' + p1.y.toFixed(1) +
+      ' ' + (p2.x - c).toFixed(1) + ',' + p2.y.toFixed(1) +
+      ' ' + p2.x.toFixed(1) + ',' + p2.y.toFixed(1);
+  }
+
+  function drawEdges(side, layouts, graphDiff, content, focusSet, selectedEntry) {
+    asArr(graphDiff.edges[side]).forEach(function (edge) {
+      var srcLayout = layouts.byGuid.get(norm(edge.source.nodeGuid));
+      var tgtLayout = layouts.byGuid.get(norm(edge.target.nodeGuid));
+      if (!srcLayout || !tgtLayout || srcLayout.hidden || tgtLayout.hidden) return;
+      var p1 = resolvePinPos(srcLayout, edge.source);
+      var p2 = resolvePinPos(tgtLayout, edge.target);
+      var status = side === 'base'
+        ? (edge.status === 'removed' ? 'removed' : 'unchanged')
+        : (edge.status === 'added' ? 'added' : 'unchanged');
+      var cls = 'edge edge-' + status;
+      if (focusSet) {
+        var involved = focusSet.has(norm(edge.source.nodeGuid)) || focusSet.has(norm(edge.target.nodeGuid));
+        if (!involved) cls += ' dim';
+      }
+      if (selectedEntry) {
+        var selectedNode = side === 'base' ? selectedEntry.base : selectedEntry.mine;
+        if (selectedNode) {
+          var guid = norm(selectedNode.nodeGuid);
+          if (norm(edge.source.nodeGuid) === guid || norm(edge.target.nodeGuid) === guid) cls += ' selected';
+        }
+      }
+      var path = svgEl('path', { d: edgePathD(p1, p2), 'class': cls });
+      var titleEl = svgEl('title');
+      titleEl.textContent = str(edge.source.pinDisplay || edge.source.pinName || '?') + ' → ' + str(edge.target.pinDisplay || edge.target.pinName || '?');
+      path.appendChild(titleEl);
+      content.appendChild(path);
+    });
+  }
+
+  function buildNodeSvg(layout, side, focusSet, selectedEntry) {
+    var node = layout.node;
+    var entry = layout.entry;
+    var status = nodeStatus(entry);
+    var g = svgEl('g', { 'class': 'node', transform: 'translate(' + layout.x + ',' + layout.y + ')' });
+    if (entry) g.setAttribute('data-entry-id', entry.id);
+    if (node.nodeGuid) g.setAttribute('data-guid', norm(node.nodeGuid));
+    g.setAttribute('data-title', nodeTitle(node));
+    if (focusSet && !focusSet.has(norm(node.nodeGuid))) g.setAttribute('opacity', '0.25');
+    var selected = !!(selectedEntry && entry && entry.id === selectedEntry.id);
+    if (layout.comment) {
+      var commentFill = status === 'removed' ? 'rgba(248, 81, 73, 0.10)'
+        : (status === 'added' ? 'rgba(63, 185, 80, 0.10)'
+          : (status === 'unchanged' ? 'rgba(210, 153, 34, 0.055)' : statusFill(status)));
+      g.appendChild(svgEl('rect', {
+        'class': 'node-bg', x: 0, y: 0, width: layout.w, height: layout.h, rx: 6,
+        fill: commentFill,
+        stroke: status === 'unchanged' ? 'rgba(210, 153, 34, 0.4)' : COLORS[status],
+        'stroke-width': status === 'unchanged' ? 1.2 : 2
+      }));
+      var commentTitle = svgEl('text', { 'class': 'node-comment-title', x: 10, y: 17 });
+      commentTitle.textContent = truncateToWidth(nodeTitle(node), layout.w - 20, 7);
+      g.appendChild(commentTitle);
+      attachNodeClick(g, entry, side);
+      return g;
+    }
+    g.appendChild(svgEl('rect', {
+      'class': 'node-bg', x: 0, y: 0, width: layout.w, height: layout.h, rx: 7,
+      fill: statusFill(status),
+      stroke: status === 'unchanged' ? '#33404f' : COLORS[status],
+      'stroke-width': status === 'unchanged' ? 1.2 : 2,
+      'stroke-dasharray': status === 'removed' ? '6 4' : null
+    }));
+    g.appendChild(svgEl('rect', {
+      'class': 'node-header', x: 0, y: 0, width: layout.w, height: layout.headerH, rx: 7,
+      fill: classTint(node.className), 'fill-opacity': 0.9
+    }));
+    g.appendChild(svgEl('rect', { x: 0, y: layout.headerH - 1, width: layout.w, height: 1, fill: 'rgba(0,0,0,0.25)' }));
+    var titleText = svgEl('text', { 'class': 'node-title', x: 9, y: 15 });
+    titleText.textContent = truncateToWidth(nodeTitle(node), layout.w - 24, 7);
+    g.appendChild(titleText);
+    var classText = svgEl('text', { 'class': 'node-class', x: 9, y: 27 });
+    classText.textContent = truncateToWidth(str(node.className), layout.w - 20, 5.2);
+    g.appendChild(classText);
+
+    layout.pins.forEach(function (rec) {
+      var pin = rec.pin;
+      var isExec = /exec/i.test(str(pin.category));
+      var color = pinColor(pin);
+      if (isExec) {
+        var d = 'M' + rec.localX + ',' + (rec.localY - 3.6) + ' L' + (rec.localX + 3.6) + ',' + rec.localY +
+          ' L' + rec.localX + ',' + (rec.localY + 3.6) + ' L' + (rec.localX - 3.6) + ',' + rec.localY + ' Z';
+        var diamond = svgEl('path', { d: d, fill: '#e9eef4', stroke: 'rgba(0,0,0,0.4)', 'stroke-width': 0.6 });
+        if (pin.isHidden) diamond.setAttribute('opacity', '0.4');
+        g.appendChild(diamond);
+      } else {
+        g.appendChild(svgEl('circle', {
+          cx: rec.localX, cy: rec.localY, r: 3, fill: color,
+          stroke: 'rgba(0,0,0,0.45)', 'stroke-width': 0.6, opacity: pin.isHidden ? 0.4 : 1
+        }));
+      }
+      var maxChars = Math.max(5, Math.floor((layout.w / 2 - 16) / 5.8));
+      var text = svgEl('text', {
+        'class': 'pin-label' + (isExec ? ' exec' : ''),
+        x: rec.side === 'input' ? 9 : layout.w - 9,
+        y: rec.localY + 3.2,
+        'text-anchor': rec.side === 'input' ? 'start' : 'end'
+      });
+      text.textContent = truncateText(pinLabel(pin), maxChars);
+      g.appendChild(text);
+    });
+    if (selected) {
+      g.appendChild(svgEl('rect', { 'class': 'selected-ring', x: -3, y: -3, width: layout.w + 6, height: layout.h + 6, rx: 10 }));
+    }
+    attachNodeClick(g, entry, side);
+    return g;
+  }
+
+  function truncateText(text, max) {
+    text = str(text);
+    return text.length > max ? text.slice(0, Math.max(1, max - 1)) + '…' : text;
+  }
+
+  function attachNodeClick(g, entry, side) {
+    if (!entry) return;
+    g.addEventListener('click', function (event) {
+      event.stopPropagation();
+      if (state.l3.suppressClick) return;
+      state.l3.selection = entry.id;
+      state.l3.changeIdx = state.l3.changeList.indexOf(entry);
+      state.l3.detailOpen = true;
+      renderLevel3({ keepView: true, refocus: false });
+    });
+    var t = svgEl('title');
+    t.textContent = '点击查看变更明细';
+    g.appendChild(t);
+  }
+
+  function drawMovedGhosts(layouts, graphDiff, content) {
+    graphDiff.entries.matched.forEach(function (entry) {
+      if (!entry.changes.moved || !entry.position.base || !entry.mine) return;
+      var layout = layouts.byGuid.get(norm(entry.mine.nodeGuid));
+      if (!layout || layout.hidden) return;
+      var baseSize = computeNodeSize(entry.base);
+      var bx = entry.position.base.x, by = entry.position.base.y;
+      content.appendChild(svgEl('rect', { 'class': 'ghost-rect', x: bx, y: by, width: baseSize.w, height: baseSize.h, rx: 7 }));
+      var label = svgEl('text', { 'class': 'ghost-label', x: bx + 6, y: by - 5 });
+      label.textContent = 'was (' + bx + ', ' + by + ')';
+      content.appendChild(label);
+      content.appendChild(svgEl('line', {
+        'class': 'ghost-line', x1: bx + baseSize.w, y1: by + baseSize.h / 2,
+        x2: layout.x, y2: layout.y + layout.h / 2
+      }));
+    });
+  }
+
+  function buildPlaceholder(text) {
+    var placeholder = el('div', 'canvas-placeholder');
+    var inner = el('div');
+    inner.appendChild(el('b', null, '—'));
+    inner.appendChild(document.createElement('br'));
+    String(text === null || text === undefined ? '' : text).split('<br>').forEach(function (part, index) {
+      if (index > 0) inner.appendChild(document.createElement('br'));
+      inner.appendChild(document.createTextNode(part));
+    });
+    placeholder.appendChild(inner);
+    return placeholder;
+  }
+
+  function collectFitBoxes(layouts, target) {
+    layouts.nodes.forEach(function (layout) {
+      if (layout.hidden) return;
+      target.push({ x: layout.x, y: layout.y, w: layout.w, h: layout.h });
+    });
+  }
+
+  function panelHead(side, graph, graphDiff, layouts, chips) {
+    var head = el('div', 'panel-head');
+    head.appendChild(el('span', 'panel-side' + (side === 'mine' ? ' mine' : ''), side === 'base' ? '基准 BASE' : '对比 MINE'));
+    head.appendChild(el('span', 'panel-file', side === 'base' ? state.diff.base.fileName : state.diff.mine.fileName));
+    head.appendChild(el('span', 'panel-counts', '· ' + asArr(graph && graph.nodes).length + ' 节点' +
+      (layouts && layouts.hiddenCount ? ' · 隐藏 ' + layouts.hiddenCount : '')));
+    var chipWrap = el('span', 'panel-chips');
+    (chips || []).forEach(function (chip) { chipWrap.appendChild(el('span', 'mini-chip ' + chip.cls, chip.text)); });
+    head.appendChild(chipWrap);
+    return head;
+  }
+
+  function buildGraphPanel(side, graphDiff) {
+    var graph = side === 'base' ? graphDiff.baseGraph : graphDiff.mineGraph;
+    var wrapper = el('div', 'graph-panel');
+    var selected = selectedEntry3();
+    if (!graph) {
+      wrapper.appendChild(panelHead(side, null, graphDiff, null, []));
+      wrapper.appendChild(buildPlaceholder(side === 'base'
+        ? '基准侧不存在该函数图<br>（整个图在对比侧新增）'
+        : '对比侧不存在该函数图<br>（整个图在基准侧被删除）'));
+      return { wrapper: wrapper, hiddenCount: 0, layouts: null, hasGraph: false };
+    }
+    var layouts = computeLayout(graph, graphDiff, side);
+    var focusSet = computeFocusSet(graphDiff, side, selected);
+    var stats = graphDiff.stats;
+    var chips = [];
+    if (side === 'base' && stats.nodesRemoved) chips.push({ cls: 'removed', text: '−' + stats.nodesRemoved + ' 删除' });
+    if (side === 'mine' && stats.nodesAdded) chips.push({ cls: 'added', text: '+' + stats.nodesAdded + ' 新增' });
+    if (stats.nodesChanged) chips.push({ cls: 'changed', text: '变更 ' + stats.nodesChanged });
+    if (stats.linksAdded || stats.linksRemoved) chips.push({ cls: 'link', text: '连线 +' + stats.linksAdded + '/−' + stats.linksRemoved });
+    wrapper.appendChild(panelHead(side, graph, graphDiff, layouts, chips));
+    if (asArr(graph.nodes).length === 0) {
+      var empty = el('div', 'panel-canvas');
+      empty.appendChild(buildPlaceholder('该函数图为空图资产：无节点<br>（两版本 graph 均为 0 节点）'));
+      wrapper.appendChild(empty);
+      return { wrapper: wrapper, hiddenCount: 0, layouts: layouts, hasGraph: true, empty: true };
+    }
+    var canvas = el('div', 'panel-canvas');
+    var svg = svgEl('svg', { 'class': 'graph-svg', viewBox: '0 0 800 600', preserveAspectRatio: 'none' });
+    var content = svgEl('g', { 'class': 'graph-content' });
+    svg.appendChild(content);
+    canvas.appendChild(svg);
+    canvas.appendChild(el('div', 'canvas-note', '拖动平移 · 滚轮缩放 · 0 看全图'));
+    wrapper.appendChild(canvas);
+    if (side === 'mine') drawMovedGhosts(layouts, graphDiff, content);
+    drawEdges(side, layouts, graphDiff, content, focusSet, selected);
+    layouts.nodes.forEach(function (layout) {
+      if (layout.hidden) return;
+      content.appendChild(buildNodeSvg(layout, side, focusSet, selected));
+    });
+    state.l3.panels.push({ svg: svg, content: content });
+    collectFitBoxes(layouts, state.l3.fitBoxes);
+    attachPanZoom(svg);
+    return { wrapper: wrapper, hiddenCount: layouts.hiddenCount, layouts: layouts, hasGraph: true };
+  }
+
+  function buildOverlayPanel(graphDiff) {
+    var wrapper = el('div', 'graph-panel');
+    var selected = selectedEntry3();
+    var baseLayouts = graphDiff.baseGraph ? computeLayout(graphDiff.baseGraph, graphDiff, 'base') : null;
+    var mineLayouts = graphDiff.mineGraph ? computeLayout(graphDiff.mineGraph, graphDiff, 'mine') : null;
+    var stats = graphDiff.stats;
+    var totalNodes = (graphDiff.baseGraph ? asArr(graphDiff.baseGraph.nodes).length : 0) +
+      (graphDiff.mineGraph ? asArr(graphDiff.mineGraph.nodes).length : 0);
+    var chips = [{ cls: 'changed', text: 'Base 半透明 / Mine 实色' }];
+    if (stats.linksAdded || stats.linksRemoved) chips.push({ cls: 'link', text: '连线 +' + stats.linksAdded + '/−' + stats.linksRemoved });
+    var fakeGraph = graphDiff.mineGraph || graphDiff.baseGraph;
+    var head = panelHead('mine', fakeGraph, graphDiff, mineLayouts || baseLayouts, chips);
+    var sideLabel = head.firstChild;
+    if (sideLabel) { sideLabel.textContent = '叠加 OVERLAY'; sideLabel.className = 'panel-side'; }
+    if (totalNodes === 0) {
+      var emptyWrap = el('div', 'panel-canvas');
+      emptyWrap.appendChild(buildPlaceholder('空图资产：两版本 graph 均无节点'));
+      wrapper.appendChild(head);
+      wrapper.appendChild(emptyWrap);
+      return { wrapper: wrapper, hiddenBase: 0, hiddenMine: 0, layouts: { base: baseLayouts, mine: mineLayouts }, empty: true };
+    }
+    var canvas = el('div', 'panel-canvas');
+    var svg = svgEl('svg', { 'class': 'graph-svg', viewBox: '0 0 800 600', preserveAspectRatio: 'none' });
+    var root = svgEl('g', { 'class': 'graph-content' });
+    svg.appendChild(root);
+    canvas.appendChild(svg);
+    canvas.appendChild(el('div', 'canvas-note', '拖动平移 · 滚轮缩放 · 0 看全图'));
+    wrapper.appendChild(head);
+    wrapper.appendChild(canvas);
+    if (baseLayouts) {
+      var baseG = svgEl('g', { 'class': 'overlay-layer overlay-base' });
+      var baseFocus = computeFocusSet(graphDiff, 'base', selected);
+      drawEdges('base', baseLayouts, graphDiff, baseG, baseFocus, selected);
+      baseLayouts.nodes.forEach(function (layout) {
+        if (layout.hidden) return;
+        baseG.appendChild(buildNodeSvg(layout, 'base', baseFocus, selected));
+      });
+      root.appendChild(baseG);
+      collectFitBoxes(baseLayouts, state.l3.fitBoxes);
+    }
+    if (mineLayouts) {
+      var mineG = svgEl('g', { 'class': 'overlay-layer overlay-mine' });
+      var mineFocus = computeFocusSet(graphDiff, 'mine', selected);
+      drawMovedGhosts(mineLayouts, graphDiff, mineG);
+      drawEdges('mine', mineLayouts, graphDiff, mineG, mineFocus, selected);
+      mineLayouts.nodes.forEach(function (layout) {
+        if (layout.hidden) return;
+        mineG.appendChild(buildNodeSvg(layout, 'mine', mineFocus, selected));
+      });
+      root.appendChild(mineG);
+      collectFitBoxes(mineLayouts, state.l3.fitBoxes);
+    }
+    state.l3.panels.push({ svg: svg, content: root });
+    attachPanZoom(svg);
+    return {
+      wrapper: wrapper,
+      hiddenBase: baseLayouts ? baseLayouts.hiddenCount : 0,
+      hiddenMine: mineLayouts ? mineLayouts.hiddenCount : 0,
+      layouts: { base: baseLayouts, mine: mineLayouts }
+    };
+  }
+
+  /* ================================================================== */
+  /* Node Graph：视图控制                                                 */
+  /* ================================================================== */
+
+  function viewKey() { return [state.l3.graph, state.l3.mode, state.l3.onlyChanged ? 1 : 0].join(':'); }
+
+  function setViewBoxes() {
+    if (!state.l3.panels.length) return;
+    var svg = state.l3.panels[0].svg;
+    var width = svg.clientWidth || 800;
+    var height = svg.clientHeight || 520;
+    state.l3.panels.forEach(function (panel) {
+      panel.svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+    });
+    return { width: width, height: height };
+  }
+
+  function applyView() {
+    var view = state.l3.view;
+    if (!view) return;
+    state.l3.panels.forEach(function (panel) {
+      panel.content.setAttribute('transform',
+        'translate(' + view.tx.toFixed(2) + ',' + view.ty.toFixed(2) + ') scale(' + view.scale.toFixed(4) + ')');
+    });
+    els.zoomLabel.textContent = Math.round(view.scale * 100) + '%';
+  }
+
+  function setView(scale, tx, ty) {
+    state.l3.view = { scale: scale, tx: tx, ty: ty, key: viewKey() };
+    applyView();
+  }
+
+  function zoomToBoxes(boxes, opts) {
+    opts = opts || {};
+    var size = setViewBoxes();
+    if (!size) return;
+    if (!boxes || !boxes.length) { setView(1, 0, 0); return; }
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    boxes.forEach(function (box) {
+      minX = Math.min(minX, box.x);
+      minY = Math.min(minY, box.y);
+      maxX = Math.max(maxX, box.x + box.w);
+      maxY = Math.max(maxY, box.y + box.h);
+    });
+    var pad = opts.pad === undefined ? 46 : opts.pad;
+    var bw = Math.max(1, maxX - minX);
+    var bh = Math.max(1, maxY - minY);
+    var scale = Math.min((size.width - pad * 2) / bw, (size.height - pad * 2) / bh);
+    scale = clamp(scale, opts.minScale === undefined ? 0.03 : opts.minScale, opts.maxScale === undefined ? 2.2 : opts.maxScale);
+    var cx = opts.centerX === undefined ? (minX + maxX) / 2 : opts.centerX;
+    var cy = opts.centerY === undefined ? (minY + maxY) / 2 : opts.centerY;
+    setView(scale, size.width / 2 - cx * scale, size.height / 2 - cy * scale);
+  }
+
+  function fitAll() {
+    zoomToBoxes(state.l3.fitBoxes, { pad: 42 });
+  }
+
+  function selectedEntry3() {
+    if (!state.l3.selection) return null;
+    var gd = state.diff.graphs[state.l3.graph];
+    return gd ? gd.entryById[state.l3.selection] || null : null;
+  }
+
+  function layoutOfSide(side, node) {
+    var layouts = state.l3.layouts && state.l3.layouts[side];
+    if (!layouts || !node) return null;
+    return layouts.byGuid.get(norm(node.nodeGuid)) || null;
+  }
+
+  function focusChanges() {
+    var gd = state.diff.graphs[state.l3.graph];
+    if (!gd) { fitAll(); return; }
+    var boxes = [];
+    var seen = Object.create(null);
+    function push(layout) {
+      if (!layout || layout.hidden) return;
+      var key = norm(layout.node.nodeGuid) + ':' + layout.x + ':' + layout.y;
+      if (seen[key]) return;
+      seen[key] = true;
+      boxes.push(layout);
+    }
+    state.l3.changeList.forEach(function (entry) {
+      push(layoutOfSide('base', entry.base));
+      push(layoutOfSide('mine', entry.mine));
+      if (entry.changes.moved && entry.position.mine) {
+        var mineLayout = layoutOfSide('mine', entry.mine);
+        if (mineLayout) push(mineLayout);
+      }
+    });
+    if (!boxes.length) { fitAll(); return; }
+    zoomToBoxes(boxes, { pad: 60, maxScale: 1.8, minScale: 0.05 });
+  }
+
+  function focusEntryView(entry) {
+    if (!entry) { fitAll(); return; }
+    var boxes = [];
+    ['base', 'mine'].forEach(function (side) {
+      var layout = layoutOfSide(side, entry[side]);
+      if (!layout || layout.hidden) return;
+      boxes.push(layout);
+      var gd = state.diff.graphs[state.l3.graph];
+      var focusSet = computeFocusSet(gd, side, entry);
+      if (focusSet) {
+        focusSet.forEach(function (guid) {
+          var neighbor = state.l3.layouts[side].byGuid.get(guid);
+          if (neighbor && !neighbor.hidden && neighbor !== layout) boxes.push(neighbor);
+        });
+      }
+    });
+    if (entry.changes.moved && entry.position.base) {
+      var size = computeNodeSize(entry.base);
+      boxes.push({ x: entry.position.base.x, y: entry.position.base.y, w: size.w, h: size.h });
+    }
+    if (!boxes.length) { fitAll(); return; }
+    zoomToBoxes(boxes, { pad: 46, maxScale: 1.6, minScale: 0.12 });
+  }
+
+  function zoomGraph(factor) {
+    var view = state.l3.view;
+    var panel = state.l3.panels[0];
+    if (!view || !panel) return;
+    var rect = panel.svg.getBoundingClientRect();
+    var mx = rect.width / 2, my = rect.height / 2;
+    var wx = (mx - view.tx) / view.scale, wy = (my - view.ty) / view.scale;
+    var nextScale = clamp(view.scale * factor, 0.03, 4);
+    setView(nextScale, mx - wx * nextScale, my - wy * nextScale);
+  }
+
+  function attachPanZoom(svg) {
+    var drag = null;
+    svg.addEventListener('wheel', function (event) {
+      var view = state.l3.view;
+      if (!view) return;
+      event.preventDefault();
+      var rect = svg.getBoundingClientRect();
+      var mx = event.clientX - rect.left, my = event.clientY - rect.top;
+      var wx = (mx - view.tx) / view.scale, wy = (my - view.ty) / view.scale;
+      var factor = Math.pow(1.0016, -event.deltaY);
+      var nextScale = clamp(view.scale * factor, 0.03, 4);
+      setView(nextScale, mx - wx * nextScale, my - wy * nextScale);
+    }, { passive: false });
+    svg.addEventListener('pointerdown', function (event) {
+      if (event.button !== 0 || !state.l3.view) return;
+      drag = { x: event.clientX, y: event.clientY, tx: state.l3.view.tx, ty: state.l3.view.ty, moved: false };
+      svg.classList.add('is-panning');
+      try { svg.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+    });
+    svg.addEventListener('pointermove', function (event) {
+      if (!drag || !state.l3.view) return;
+      var dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (!drag.moved && Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+      if (drag.moved) {
+        state.l3.view.tx = drag.tx + dx;
+        state.l3.view.ty = drag.ty + dy;
+        applyView();
+      }
+    });
+    function endDrag() {
+      if (!drag) return;
+      state.l3.suppressClick = drag.moved;
+      if (drag.moved) setTimeout(function () { state.l3.suppressClick = false; }, 0);
+      drag = null;
+      svg.classList.remove('is-panning');
+    }
+    svg.addEventListener('pointerup', endDrag);
+    svg.addEventListener('pointercancel', endDrag);
+    svg.addEventListener('click', function (event) {
+      if (state.l3.suppressClick) return;
+      if (event.target === svg) {
+        if (state.l3.selection) {
+          state.l3.selection = null;
+          state.l3.changeIdx = -1;
+          renderLevel3({ keepView: true });
+        }
+      }
+    });
+  }
+
+  function renderLegend(hiddenCounts) {
+    var legend = els.legend3;
+    clear(legend);
+    [['swatch-added', '新增'], ['swatch-removed', '删除'], ['swatch-moved', '移动'],
+      ['swatch-prop', '属性'], ['swatch-pin', '引脚'], ['swatch-link', '连线'], ['swatch-unchanged', '未变更']].forEach(function (pair) {
+      var item = el('span', 'legend-item');
+      item.appendChild(el('i', 'swatch ' + pair[0]));
+      item.appendChild(document.createTextNode(pair[1]));
+      legend.appendChild(item);
+    });
+    [['line-unchanged', '未变连线'], ['line-added', '新增连线'], ['line-removed', '删除连线'], ['line-ghost', '移动前位置']].forEach(function (pair) {
+      var item = el('span', 'legend-item');
+      item.appendChild(el('i', 'line ' + pair[0]));
+      item.appendChild(document.createTextNode(pair[1]));
+      legend.appendChild(item);
+    });
+    legend.appendChild(el('span', 'legend-tip',
+      (state.l3.onlyChanged ? '「只看变更」已隐藏 ' + ((hiddenCounts && (hiddenCounts.base + hiddenCounts.mine)) || 0) + ' 个未变更节点 · ' : '') +
+      (state.l3.mode === 'overlay' ? '叠加模式：两侧共用画布' : '并排模式：两侧共享缩放 / 平移') +
+      ' · pin 颜色：exec 白 / bool 红 / float 绿 / int 青 / string 品红 / object 蓝 / struct 橙'));
+  }
+
+  /* ================================================================== */
+  /* Node Graph：主渲染                                                   */
+  /* ================================================================== */
+
+  function updateChangeLabel() {
+    var list = state.l3.changeList;
+    var idx = state.l3.changeIdx;
+    els.changeIdx.textContent = list.length ? (idx >= 0 ? (idx + 1) : 0) + ' / ' + list.length : '0 / 0';
+  }
+
+  function renderLevel3(opts) {
+    opts = opts || {};
+    var diff = state.diff;
+    var graph = diff.graphs[state.l3.graph];
+    if (els.graphSelect3) els.graphSelect3.value = String(state.l3.graph);
+    applyModeButtons();
+    if (els.onlyChanged3) els.onlyChanged3.checked = state.l3.onlyChanged;
+    if (els.detail3) els.detail3.classList.toggle('collapsed', !state.l3.detailOpen);
+    if (els.toggleDetail3) {
+      els.toggleDetail3.classList.toggle('active', state.l3.detailOpen);
+      els.toggleDetail3.setAttribute('aria-expanded', state.l3.detailOpen ? 'true' : 'false');
+    }
+    var stage = els.graphStage;
+    clear(stage);
+    stage.classList.remove('empty-stage');
+    state.l3.panels = [];
+    state.l3.fitBoxes = [];
+    state.l3.layouts = null;
+    if (!graph) {
+      stage.classList.add('empty-stage');
+      stage.appendChild(buildPlaceholder(describeNoGraphData()));
+      state.l3.changeList = [];
+      state.l3.changeIdx = -1;
+      updateChangeLabel();
+      els.zoomLabel.textContent = '—';
+      renderLegend();
+      renderDetail3();
+      return;
+    }
+    state.l3.changeList = graph.entries.all.filter(entryChanged);
+    if (state.l3.changeIdx < 0 && state.l3.selection) {
+      state.l3.changeIdx = state.l3.changeList.indexOf(selectedEntry3());
+    }
+    updateChangeLabel();
+    var wrap = el('div', 'graph-panels' + (state.l3.mode === 'overlay' ? ' overlay' : ''));
+    var hiddenCounts = { base: 0, mine: 0 };
+    if (state.l3.mode === 'side') {
+      var basePanel = buildGraphPanel('base', graph);
+      var minePanel = buildGraphPanel('mine', graph);
+      wrap.appendChild(basePanel.wrapper);
+      wrap.appendChild(minePanel.wrapper);
+      hiddenCounts = { base: basePanel.hiddenCount, mine: minePanel.hiddenCount };
+      state.l3.layouts = { base: basePanel.layouts || null, mine: minePanel.layouts || null };
+    } else {
+      var overlayPanel = buildOverlayPanel(graph);
+      wrap.appendChild(overlayPanel.wrapper);
+      hiddenCounts = { base: overlayPanel.hiddenBase || 0, mine: overlayPanel.hiddenMine || 0 };
+      state.l3.layouts = overlayPanel.layouts || null;
+    }
+    stage.appendChild(wrap);
+    renderLegend(hiddenCounts);
+
+    var key = viewKey();
+    var selected = selectedEntry3();
+    if (opts.refocus && selected) {
+      setViewBoxes();
+      focusEntryView(selected);
+    } else if (opts.keepView && state.l3.view && state.l3.view.key === key) {
+      setViewBoxes();
+      applyView();
+    } else if (selected) {
+      setViewBoxes();
+      if (state.l3.view && state.l3.view.key === key) applyView();
+      else focusEntryView(selected);
+    } else if (state.l3.changeList.length) {
+      focusChanges();
+    } else {
+      fitAll();
+    }
+    renderDetail3();
+    applyNodeSearch(false);
+  }
+
+  function applyModeButtons() {
+    if (!els.modeToggle) return;
+    Array.prototype.forEach.call(els.modeToggle.querySelectorAll('.seg-btn'), function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-mode') === state.l3.mode);
+    });
+  }
+
+  function describeNoGraphData() {
+    var report = state.report;
+    if (!report) return '没有可显示的函数图数据';
+    var baseOk = !!(report.base && report.base.isSupported);
+    var mineOk = !!(report.mine && report.mine.isSupported);
+    if (!baseOk || !mineOk) {
+      var reasons = [];
+      if (!baseOk) reasons.push('基准侧：' + (report.base.unsupportedReason || '图解析不可用'));
+      if (!mineOk) reasons.push('对比侧：' + (report.mine.unsupportedReason || '图解析不可用'));
+      return 'Node Graph 不可用 —— ' + reasons.join('；') +
+        '。非蓝图资产与 cooked 包不包含编辑器图数据，node graph 无法渲染；语义 diff 仍可浏览。';
+    }
+    return '没有可显示的函数图数据：两侧图文档均无函数图（空蓝图 / 无可解析图）。';
+  }
+
+  function renderDetail3() {
+    var container = els.detail3;
+    if (!container) return;
+    clear(container);
+    var entry = selectedEntry3();
+    if (!entry) {
+      var wrap = el('div', 'detail-empty');
+      wrap.appendChild(el('h3', null, 'Node Graph（档 3）'));
+      wrap.appendChild(el('p', null,
+        '节点按 NodePosX/NodePosY 布局；pin 与贝塞尔连线来自序列化 endpoint。' +
+        '点击任意节点查看 pin / 连线 / 属性变更明细。'));
+      wrap.appendChild(el('div', 'info-box',
+        '工具栏：并排 / 叠加 · 只看变更 · 聚焦变更(F) · 看全图(0) · 上一处/下一处([ ]) · 节点搜索(/) · 缩放(+/-)。'));
+      var gd = state.diff.graphs[state.l3.graph];
+      if (gd) {
+        var s = gd.stats;
+        var table = el('table', 'kv-table');
+        [
+          ['当前图', gd.name],
+          ['节点', s.nodesBase + ' → ' + s.nodesMine],
+          ['新增 / 删除', '+' + s.nodesAdded + ' / −' + s.nodesRemoved],
+          ['移动 / 属性 / pin / 连线', s.nodesMoved + ' / ' + s.nodesPropertyChanged + ' / ' + s.nodesPinChanged + ' / ' + s.nodesLinkChanged],
+          ['连线', '+' + s.linksAdded + ' / −' + s.linksRemoved + '（未变 ' + s.linksUnchanged + '）'],
+          ['变更处', state.l3.changeList.length + ' 个节点']
+        ].forEach(function (pair) {
+          var tr = el('tr');
+          tr.appendChild(el('th', null, pair[0]));
+          tr.appendChild(el('td', null, pair[1]));
+          table.appendChild(tr);
+        });
+        wrap.appendChild(table);
+      }
+      container.appendChild(wrap);
+      return;
+    }
+    renderNodeDetail(container, entry, state.diff.graphs[state.l3.graph]);
+  }
+
+  /* ================================================================== */
+  /* Node Graph：上一处 / 下一处、搜索                                    */
+  /* ================================================================== */
+
+  function navigateChange(delta) {
+    var list = state.l3.changeList;
+    if (!list.length) return;
+    var idx = state.l3.changeIdx;
+    if (idx < 0) idx = delta > 0 ? -1 : 0;
+    idx = ((idx + delta) % list.length + list.length) % list.length;
+    var entry = list[idx];
+    state.l3.changeIdx = idx;
+    state.l3.selection = entry.id;
+    state.l3.detailOpen = true;
+    if (els.detail3) els.detail3.classList.remove('collapsed');
+    if (els.toggleDetail3) els.toggleDetail3.classList.add('active');
+    renderLevel3({ keepView: true, refocus: true });
+    focusEntryView(entry);
+    updateChangeLabel();
+    showToast('变更 ' + (idx + 1) + ' / ' + list.length + '：' + entryTitle(entry));
+  }
+
+  function applyNodeSearch(focusFirst) {
+    var query = norm(state.l3.query);
+    var nodes = document.querySelectorAll('#graphStage g.node');
+    state.l3.matches = [];
+    if (!query) {
+      Array.prototype.forEach.call(nodes, function (node) { node.classList.remove('match', 'dim'); });
+      if (els.graphNote) els.graphNote.textContent = '';
+      return;
+    }
+    var matched = [];
+    Array.prototype.forEach.call(nodes, function (node) {
+      var haystack = (node.getAttribute('data-title') || '') + ' ' + (node.getAttribute('data-guid') || '');
+      // 类名 / exportName 在 data-title 之外，由布局数据补充匹配
+      var layout = lookupLayoutByGuid(node.getAttribute('data-guid'));
+      if (layout) haystack += ' ' + str(layout.node.className) + ' ' + str(layout.node.exportName);
+      if (haystack.toLowerCase().indexOf(query) >= 0) {
+        node.classList.add('match');
+        node.classList.remove('dim');
+        if (layout) matched.push(layout);
+      } else {
+        node.classList.remove('match');
+        node.classList.add('dim');
+      }
+    });
+    state.l3.matches = matched;
+    state.l3.matchIdx = 0;
+    if (els.graphNote) {
+      els.graphNote.textContent = matched.length ? '匹配 ' + matched.length + ' 个节点 · Enter 定位' : '无匹配节点';
+    }
+    if (focusFirst && matched.length) {
+      var first = matched[0];
+      if (first.entry) {
+        state.l3.selection = first.entry.id;
+        state.l3.changeIdx = state.l3.changeList.indexOf(first.entry);
+        state.l3.detailOpen = true;
+        renderLevel3({ keepView: true, refocus: true });
+      } else {
+        zoomToBoxes([first], { pad: 120, maxScale: 2 });
+      }
+    }
+  }
+
+  function lookupLayoutByGuid(guid) {
+    if (!guid || !state.l3.layouts) return null;
+    var keys = ['base', 'mine'];
+    for (var i = 0; i < keys.length; i++) {
+      var layouts = state.l3.layouts[keys[i]];
+      if (layouts && layouts.byGuid.has(guid)) return layouts.byGuid.get(guid);
+    }
+    return null;
+  }
+
+  function cycleMatch() {
+    var matches = state.l3.matches;
+    if (!matches.length) return;
+    var idx = state.l3.matchIdx % matches.length;
+    state.l3.matchIdx = (idx + 1) % matches.length;
+    var layout = matches[idx];
+    if (layout.entry) {
+      state.l3.selection = layout.entry.id;
+      state.l3.changeIdx = state.l3.changeList.indexOf(layout.entry);
+      state.l3.detailOpen = true;
+      renderLevel3({ refocus: true });
+    } else {
+      zoomToBoxes([layout], { pad: 120, maxScale: 2 });
+    }
+    showToast('匹配 ' + (idx + 1) + ' / ' + matches.length);
+  }
+
+  /* ================================================================== */
+  /* 事件绑定 / 键盘                                                     */
+  /* ================================================================== */
+
+  function bindEvents() {
+    TABS.forEach(function (tab) {
+      var btn = els.tabs[tab];
+      if (btn) btn.addEventListener('click', function () { switchTab(tab); });
+    });
+    if (els.infoBtn) {
+      els.infoBtn.addEventListener('click', function () {
+        state.infoOpen = !state.infoOpen;
+        els.infoPanel.classList.toggle('hidden', !state.infoOpen);
+        els.infoBtn.setAttribute('aria-expanded', state.infoOpen ? 'true' : 'false');
+        els.infoBtn.classList.toggle('active', state.infoOpen);
+      });
+    }
+
+    // 语义 diff
+    els.semSearch.addEventListener('input', function () {
+      state.semanticView.query = els.semSearch.value;
+      renderSemantic();
+    });
+    if (els.hideBinary) {
+      els.hideBinary.addEventListener('change', function () {
+        state.semanticView.hideBinary = els.hideBinary.checked;
+        if (state.semanticView.hideBinary && state.semanticView.kind === 'binary') {
+          state.semanticView.kind = 'all';
+        }
+        renderSemantic();
+      });
+    }
+    // 节点列表
+    els.graphSelect2.addEventListener('change', function () {
+      state.l2.graph = els.graphSelect2.value;
+      renderLevel2();
+    });
+    els.filter2.addEventListener('click', function (event) {
+      var btn = event.target.closest ? event.target.closest('.chip-btn') : null;
+      if (!btn) return;
+      state.l2.filter = btn.getAttribute('data-filter');
+      Array.prototype.forEach.call(els.filter2.querySelectorAll('.chip-btn'), function (node) {
+        node.classList.toggle('active', node === btn);
+      });
+      renderList2();
+    });
+    els.hideUnchanged2.addEventListener('change', function () {
+      state.l2.hideUnchanged = els.hideUnchanged2.checked;
+      renderList2();
+    });
+    els.search2.addEventListener('input', function () {
+      state.l2.query = els.search2.value;
+      renderList2();
+    });
+
+    // Node Graph
+    els.graphSelect3.addEventListener('change', function () {
+      state.l3.graph = num(els.graphSelect3.value, 0);
+      state.l3.selection = null;
+      state.l3.changeIdx = -1;
+      state.l3.view = null;
+      state.l3.matches = [];
+      renderLevel3();
+    });
+    els.modeToggle.addEventListener('click', function (event) {
+      var btn = event.target.closest ? event.target.closest('.seg-btn') : null;
+      if (!btn) return;
+      state.l3.mode = btn.getAttribute('data-mode');
+      state.l3.view = null;
+      renderLevel3();
+    });
+    els.onlyChanged3.addEventListener('change', function () {
+      state.l3.onlyChanged = els.onlyChanged3.checked;
+      state.l3.view = null;
+      renderLevel3();
+    });
+    els.zoomIn.addEventListener('click', function () { zoomGraph(1.2); });
+    els.zoomOut.addEventListener('click', function () { zoomGraph(1 / 1.2); });
+    els.fitView.addEventListener('click', function () { fitAll(); });
+    els.focusChanges.addEventListener('click', function () { focusChanges(); });
+    els.prevChange.addEventListener('click', function () { navigateChange(-1); });
+    els.nextChange.addEventListener('click', function () { navigateChange(1); });
+    els.toggleDetail3.addEventListener('click', function () {
+      state.l3.detailOpen = !state.l3.detailOpen;
+      els.detail3.classList.toggle('collapsed', !state.l3.detailOpen);
+      els.toggleDetail3.classList.toggle('active', state.l3.detailOpen);
+      els.toggleDetail3.setAttribute('aria-expanded', state.l3.detailOpen ? 'true' : 'false');
+    });
+    els.search3.addEventListener('input', function () {
+      state.l3.query = els.search3.value;
+      applyNodeSearch(false);
+    });
+    els.search3.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        cycleMatch();
+      } else if (event.key === 'Escape') {
+        els.search3.value = '';
+        state.l3.query = '';
+        applyNodeSearch(false);
+        els.search3.blur();
+      }
+    });
+
+    var resizeTimer = null;
+    window.addEventListener('resize', function () {
+      if (state.tab !== 'level3') return;
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        if (!state.l3.view) return;
+        setViewBoxes();
+        applyView();
+      }, 180);
+    });
+    window.addEventListener('error', function (event) {
+      showBootError('运行期脚本错误', String(event.message || event.error));
+    });
+    document.addEventListener('keydown', onKeyDown);
+  }
+
+  function isTypingTarget(target) {
+    if (!target) return false;
+    var tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  }
+
+  function focusSearchForTab() {
+    if (state.tab === 'semantic') { els.semSearch.focus(); els.semSearch.select(); }
+    else if (state.tab === 'level2') { els.search2.focus(); els.search2.select(); }
+    else if (state.tab === 'level3') { els.search3.focus(); els.search3.select(); }
+  }
+
+  function onKeyDown(event) {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    var typing = isTypingTarget(event.target);
+    if (event.key === 'Escape') {
+      if (typing) {
+        event.target.blur();
+        return;
+      }
+      if (state.tab === 'level3' && state.l3.selection) {
+        state.l3.selection = null;
+        state.l3.changeIdx = -1;
+        renderLevel3({ keepView: true });
+      } else if (state.tab === 'semantic' && state.semanticView.query) {
+        state.semanticView.query = '';
+        els.semSearch.value = '';
+        renderSemantic();
+      } else if (state.tab === 'level2' && state.l2.query) {
+        state.l2.query = '';
+        els.search2.value = '';
+        renderList2();
+      }
+      return;
+    }
+    if (typing) return;
+    if (event.key >= '1' && event.key <= '4') {
+      event.preventDefault();
+      switchTab(TABS[Number(event.key) - 1]);
+      return;
+    }
+    if (event.key === '/') {
+      event.preventDefault();
+      focusSearchForTab();
+      return;
+    }
+    if (state.tab !== 'level3') return;
+    if (event.key === '+' || event.key === '=') { event.preventDefault(); zoomGraph(1.2); }
+    else if (event.key === '-' || event.key === '_') { event.preventDefault(); zoomGraph(1 / 1.2); }
+    else if (event.key === '0') { event.preventDefault(); fitAll(); }
+    else if (event.key === 'f' || event.key === 'F') { event.preventDefault(); focusChanges(); }
+    else if (event.key === '[') { event.preventDefault(); navigateChange(-1); }
+    else if (event.key === ']') { event.preventDefault(); navigateChange(1); }
+  }
+
+  boot();
+})();

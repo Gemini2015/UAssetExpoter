@@ -9,6 +9,9 @@
 > **Round-2 落地状态（2026-12-03）**：本报告的档 2/档 3 方案已在生产工具中实现并验证——`diff --format=html`
 > 生成单文件自包含的节点列表 + node graph 可视化报告。使用说明见 [blueprint-graph-diff.md](blueprint-graph-diff.md)；
 > 实现代码在 `src/UAssetExporter/BlueprintGraph/` 与 `src/UAssetExporter/Resources/GraphViewer/`。
+>
+> **Round-3 落地状态（2026-12-03）**：Tortoise 完整整合（`setup` 注册 `diff --tortoise`，浏览器打开报告）、
+> HTML 报告重做（精简/四视图/完整语义 diff/交互增强）、119 个测试全绿；详见 [blueprint-graph-diff.md](blueprint-graph-diff.md)。
 
 ## 0. 结论速览（TL;DR）
 

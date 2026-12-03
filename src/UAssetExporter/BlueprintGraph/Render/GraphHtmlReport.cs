@@ -2,12 +2,13 @@ using System.Globalization;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using UAssetExporter.Diff;
 
 namespace UAssetExporter.BlueprintGraph.Render;
 
 /// <summary>
-/// HTML 报告渲染输入（冻结契约见 artifacts/blueprint-diff-poc/round2/IMPL-CONTRACT.md §3）。
+/// HTML 报告渲染输入（冻结契约见 artifacts/blueprint-diff-poc/round3/IMPL-CONTRACT.md §2）。
 /// </summary>
 public sealed class GraphHtmlReportInput
 {
@@ -26,7 +27,7 @@ public sealed class GraphHtmlReportInput
     /// <summary>图 diff 结果；仅当两侧均 IsSupported 且调用方完成 Compare 时提供。</summary>
     public GraphDiffResult? GraphDiff { get; init; }
 
-    /// <summary>YAML 对象层语义 diff（旧有 DiffEngine 结果），用于报告头部摘要与变更列表明细。</summary>
+    /// <summary>YAML 对象层语义 diff（旧有 DiffEngine 结果），用于报告头部摘要与完整变更列表。</summary>
     public DiffReport? SemanticDiff { get; init; }
 
     /// <summary>额外 warnings（如 CLI/提取阶段降级信息）。</summary>
@@ -34,25 +35,26 @@ public sealed class GraphHtmlReportInput
 }
 
 /// <summary>
-/// 生成「单文件自包含」蓝图 graph diff HTML 报告。
+/// 生成「单文件自包含」uasset diff HTML 报告（v3：紧凑布局 + 4 tab + 完整语义 diff）。
 /// <para>
 /// 报告由内嵌资源（Resources/GraphViewer：report-template.html / styles.css / diff.js / app.js）与
 /// 内嵌 JSON 数据（&lt;script id="graph-diff-data" type="application/json"&gt;）拼装而成：
 /// 零外网依赖、file:// 双击可开；数据中的 "&lt;/" 统一转义为 "&lt;\/" 以避免提前闭合 script。
 /// </para>
 /// <para>
-/// 可用性约定：任意一侧 GraphExtractionResult 非蓝图 / 空图 / 仅节点数据时，档 3 呈现降级提示，
-/// 档 2 与语义 diff 摘要尽量保留；本方法自身不抛异常（除非内嵌资源缺失等部署级错误）。
+/// 服务端只生成 header / 降级提示 / 说明面板等静态骨架；概览、语义 diff 列表、节点列表与
+/// Node Graph 全部由前端渲染（前端从内嵌 JSON 读取全部数据，语义变更列表不再截断）。
+/// 任意一侧 GraphExtractionResult 非蓝图 / 空图时报告仍可生成，图页呈现明确降级提示。
+/// 本方法自身不抛异常（除内嵌资源缺失等部署级错误）。
 /// </para>
 /// </summary>
 public static class GraphHtmlReport
 {
-    /// <summary>内嵌数据 script 的 id（契约 §3）。</summary>
+    /// <summary>内嵌数据 script 的 id（契约 §2.5；测试与验证依赖）。</summary>
     public const string DataScriptId = "graph-diff-data";
 
-    private const int SemanticChangesLimit = 20;
-    private const int SemanticSectionsLimit = 8;
-    private const int DisplayValueLength = 180;
+    /// <summary>语义 diff 展示值长度上限（契约 §2.2：400 字符，超出标记 valueTruncated）。</summary>
+    private const int DisplayValueLength = 400;
 
     private static readonly Lazy<TemplateAssets> Assets = new(LoadAssets, LazyThreadSafetyMode.ExecutionAndPublication);
 
@@ -76,10 +78,9 @@ public static class GraphHtmlReport
         // 否则字符串中的 "</script" 会提前闭合脚本块。
         var escapedJson = dataJson.Replace("</", "<\\/", StringComparison.Ordinal);
 
-        var reportMeta = BuildReportMeta(
+        var headerMeta = BuildHeaderMeta(
             input, baseGraph, mineGraph, baseDoc, mineDoc, baseStats, mineStats, generatedAt);
-        var reportPanels = BuildReportPanels(
-            input, baseGraph, mineGraph, baseDoc, mineDoc, baseStats, mineStats, warnings);
+        var infoPanel = BuildInfoPanel(baseDoc, mineDoc, warnings, generatedAt);
         var level2Notice = BuildLevelNotice(false, baseGraph, mineGraph, baseStats, mineStats);
         var level3Notice = BuildLevelNotice(true, baseGraph, mineGraph, baseStats, mineStats);
         var title = BuildDocumentTitle(input, baseDoc, mineDoc);
@@ -88,8 +89,8 @@ public static class GraphHtmlReport
         var html = assets.Template
             .Replace("{{DOC_TITLE}}", H(title), StringComparison.Ordinal)
             .Replace("{{SOURCE_BADGE}}", sourceBadge, StringComparison.Ordinal)
-            .Replace("{{REPORT_META}}", reportMeta, StringComparison.Ordinal)
-            .Replace("{{REPORT_PANELS}}", reportPanels, StringComparison.Ordinal)
+            .Replace("{{HEADER_META}}", headerMeta, StringComparison.Ordinal)
+            .Replace("{{INFO_PANEL}}", infoPanel, StringComparison.Ordinal)
             .Replace("{{LEVEL2_NOTICE}}", level2Notice, StringComparison.Ordinal)
             .Replace("{{LEVEL3_NOTICE}}", level3Notice, StringComparison.Ordinal)
             .Replace("{{STYLES}}", assets.Styles, StringComparison.Ordinal)
@@ -144,7 +145,7 @@ public static class GraphHtmlReport
     }
 
     // ------------------------------------------------------------------
-    // 内嵌 JSON 数据（契约 §3）
+    // 内嵌 JSON 数据（契约 §2.2 / §2.5）
     // ------------------------------------------------------------------
 
     private static string SerializeData(
@@ -189,8 +190,96 @@ public static class GraphHtmlReport
             ["fileName"] = fileName,
             ["isSupported"] = result.IsSupported,
             ["unsupportedReason"] = result.UnsupportedReason,
-            ["document"] = document,
+            ["document"] = BuildCompactDocumentJson(document),
         };
+    }
+
+    /// <summary>
+    /// 内嵌图文档的紧凑裁剪：保持 GraphDocument 的 camelCase 形状（前端与 GraphJson.Deserialize 兼容），
+    /// 只省略「省略等价于默认值」的冗余字段（全 0 的 node size、空 pin 展示字段、false 布尔、空 title/warnings），
+    /// 典型 131 节点蓝图的双侧文档可减少约 10%~15% 体积（报告体积目标 §2.4）。
+    /// </summary>
+    private static JsonNode? BuildCompactDocumentJson(GraphDocument document)
+    {
+        JsonNode? root = JsonSerializer.SerializeToNode(document, GraphJson.Options);
+        if (root is not JsonObject rootObject)
+            return root;
+
+        if (rootObject["warnings"] is JsonArray documentWarnings && documentWarnings.Count == 0)
+            rootObject.Remove("warnings");
+
+        if (rootObject["graphs"] is not JsonArray graphs)
+            return rootObject;
+
+        foreach (var graphNode in graphs)
+        {
+            if (graphNode is not JsonObject graphObject || graphObject["nodes"] is not JsonArray nodes)
+                continue;
+            foreach (var node in nodes)
+            {
+                if (node is not JsonObject nodeObject)
+                    continue;
+                if (nodeObject["size"] is JsonObject size &&
+                    ReadInt(size["w"]) == 0 && ReadInt(size["h"]) == 0)
+                {
+                    nodeObject.Remove("size");
+                }
+
+                if (nodeObject["title"] is JsonValue titleValue && string.IsNullOrEmpty(ReadString(titleValue)))
+                    nodeObject.Remove("title");
+                if (nodeObject["pins"] is not JsonArray pins)
+                    continue;
+                foreach (var pin in pins)
+                {
+                    if (pin is not JsonObject pinObject)
+                        continue;
+                    RemoveWhenDefault(pinObject, "friendlyName", "");
+                    RemoveWhenDefault(pinObject, "containerType", "");
+                    RemoveWhenDefault(pinObject, "defaultValue", "");
+                    RemoveWhenDefault(pinObject, "defaultObject", "");
+                    RemoveWhenDefault(pinObject, "isHidden", false);
+                    RemoveWhenDefault(pinObject, "isNotConnectable", false);
+                }
+            }
+        }
+
+        return rootObject;
+    }
+
+    private static int ReadInt(JsonNode? node)
+    {
+        try
+        {
+            return node is JsonValue value && value.TryGetValue<int>(out var number) ? number : 0;
+        }
+        catch (InvalidOperationException)
+        {
+            return 0;
+        }
+    }
+
+    private static string ReadString(JsonValue node)
+    {
+        try
+        {
+            return node.TryGetValue<string>(out var text) ? text ?? "" : "";
+        }
+        catch (InvalidOperationException)
+        {
+            return "";
+        }
+    }
+
+    private static void RemoveWhenDefault(JsonObject obj, string key, string defaultValue)
+    {
+        if (obj[key] is JsonValue value && string.Equals(ReadString(value), defaultValue, StringComparison.Ordinal))
+            obj.Remove(key);
+    }
+
+    private static void RemoveWhenDefault(JsonObject obj, string key, bool defaultValue)
+    {
+        if (obj[key] is JsonValue value && value.TryGetValue<bool>(out var flag) && flag == defaultValue)
+            obj.Remove(key);
     }
 
     private static Dictionary<string, object?>? BuildGraphSummaryPayload(GraphDiffResult? graphDiff)
@@ -218,27 +307,43 @@ public static class GraphHtmlReport
         };
     }
 
+    /// <summary>
+    /// 完整语义 diff 载荷：保留既有 summary 字段，并追加全部 Changes + Ignored
+    /// （kind=Added/Removed/Changed/Ignored、path/base/mine/binary/valueTruncated）与 counts。
+    /// </summary>
     private static Dictionary<string, object?>? BuildSemanticPayload(DiffReport? semantic)
     {
         if (semantic is null)
             return null;
 
         var summary = semantic.Summary;
-        var changes = new List<Dictionary<string, object?>>();
+        var changes = new List<Dictionary<string, object?>>(semantic.Changes.Count + semantic.Ignored.Count);
+        var counts = new int[4]; // added / removed / changed / binary
         foreach (var entry in semantic.Changes)
         {
+            changes.Add(BuildChangePayload(entry, "Ignored", ignored: false));
             if (entry.IsBinary)
-                continue;
-            if (changes.Count >= SemanticChangesLimit)
-                break;
-            changes.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                ["path"] = entry.Path,
-                ["kind"] = KindName(entry.Kind),
-                ["baseValue"] = DisplayValue(entry.BaseValue, DisplayValueLength),
-                ["mineValue"] = DisplayValue(entry.MineValue, DisplayValueLength),
-            });
+                counts[3]++;
+                continue;
+            }
+
+            switch (entry.Kind)
+            {
+                case ChangeKind.Added:
+                    counts[0]++;
+                    break;
+                case ChangeKind.Removed:
+                    counts[1]++;
+                    break;
+                default:
+                    counts[2]++;
+                    break;
+            }
         }
+
+        foreach (var entry in semantic.Ignored)
+            changes.Add(BuildChangePayload(entry, "Ignored", ignored: true));
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -253,7 +358,40 @@ public static class GraphHtmlReport
                 ["sections"] = summary.Sections,
             },
             ["changes"] = changes,
+            ["counts"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["added"] = counts[0],
+                ["removed"] = counts[1],
+                ["changed"] = counts[2],
+                ["binary"] = counts[3],
+                ["ignored"] = semantic.Ignored.Count,
+            },
             ["maxValueLength"] = semantic.MaxValueLength,
+        };
+    }
+
+    private static Dictionary<string, object?> BuildChangePayload(DiffEntry entry, string ignoredKind, bool ignored)
+    {
+        var baseTruncated = false;
+        var mineTruncated = false;
+        var baseText = entry.BaseValue is null ? null : DisplayValue(entry.BaseValue, DisplayValueLength, out baseTruncated);
+        var mineText = entry.MineValue is null ? null : DisplayValue(entry.MineValue, DisplayValueLength, out mineTruncated);
+        var kind = ignored ? ignoredKind : entry.Kind switch
+        {
+            ChangeKind.Added => "Added",
+            ChangeKind.Removed => "Removed",
+            _ => "Changed",
+        };
+
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["kind"] = kind,
+            ["path"] = entry.Path,
+            ["base"] = baseText,
+            ["mine"] = mineText,
+            ["binary"] = entry.IsBinary,
+            ["valueTruncated"] = (entry.BaseValue is not null && baseTruncated) ||
+                                  (entry.MineValue is not null && mineTruncated),
         };
     }
 
@@ -327,10 +465,10 @@ public static class GraphHtmlReport
     }
 
     // ------------------------------------------------------------------
-    // Header / 摘要面板 HTML
+    // Header / 资产卡片 / 说明面板（服务端静态骨架）
     // ------------------------------------------------------------------
 
-    private static string BuildReportMeta(
+    private static string BuildHeaderMeta(
         GraphHtmlReportInput input,
         GraphExtractionResult baseGraph,
         GraphExtractionResult mineGraph,
@@ -341,83 +479,34 @@ public static class GraphHtmlReport
         DateTimeOffset generatedAt)
     {
         var sb = new StringBuilder(4096);
-
-        sb.AppendLine("<div class=\"asset-pair\">");
-        AppendAssetCard(sb, "基准 BASE", input.BaseAssetPath, baseGraph, baseDoc, baseStats);
-        sb.AppendLine("  <div class=\"asset-arrow\">→</div>");
-        AppendAssetCard(sb, "对比 MINE", input.MineAssetPath, mineGraph, mineDoc, mineStats);
-        sb.AppendLine("</div>");
-
-        // 数据来源 / 引擎版本 / 生成时间
-        sb.AppendLine("<div class=\"report-facts\">");
-        sb.Append("  <span class=\"fact\"><span class=\"muted\">数据来源</span> <b>");
-        sb.Append(H(DetectSourceLabel(baseDoc, mineDoc)));
+        sb.AppendLine("<div class=\"asset-bar-inner\">");
+        AppendAssetCard(sb, "BASE", "基准", input.BaseAssetPath, baseGraph, baseDoc, baseStats);
+        sb.AppendLine("  <span class=\"asset-arrow\" aria-hidden=\"true\">→</span>");
+        AppendAssetCard(sb, "MINE", "对比", input.MineAssetPath, mineGraph, mineDoc, mineStats);
+        sb.AppendLine("  <div class=\"asset-summary\">");
+        sb.Append("    <span class=\"sum\"><span class=\"muted\">语义差异</span> <b>");
+        sb.Append(input.SemanticDiff is { } semantic ? SemanticTotal(semantic) : 0);
+        sb.Append("</b></span>");
+        sb.Append("    <span class=\"sum\"><span class=\"muted\">图差异</span> <b>");
+        sb.Append(input.GraphDiff?.Summary.TotalChanges ?? 0);
+        sb.Append("</b></span>");
+        sb.Append("    <span class=\"sum\"><span class=\"muted\">忽略</span> <b>");
+        sb.Append(input.SemanticDiff?.Summary.Ignored ?? 0);
+        sb.Append("</b></span>");
+        sb.Append("    <span class=\"sum\"><span class=\"muted\">生成</span> <b>");
+        sb.Append(H(generatedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)));
         sb.AppendLine("</b></span>");
-        sb.Append("  <span class=\"fact\"><span class=\"muted\">引擎版本</span> <b>");
-        sb.Append(H(DetectEngineVersion(baseDoc, mineDoc)));
-        sb.AppendLine("</b></span>");
-        sb.Append("  <span class=\"fact\"><span class=\"muted\">生成时间</span> <b>");
-        sb.Append(H(generatedAt.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture)));
-        sb.AppendLine("</b></span>");
-        sb.AppendLine("  <span class=\"fact\"><span class=\"muted\">报告形态</span> <b>单文件 · 离线 · 无外部依赖</b></span>");
-        sb.AppendLine("  <span class=\"fact\"><span class=\"muted\">数据口径</span> <b>graph-diff JSON v1</b></span>");
+        sb.AppendLine("  </div>");
         sb.AppendLine("</div>");
-
-        // 语义 diff 摘要 + 图 diff 摘要
-        sb.AppendLine("<div class=\"report-summary\">");
-        sb.AppendLine("  <span class=\"sum-label\">语义 diff</span>");
-        if (input.SemanticDiff is { } semantic)
-        {
-            var s = semantic.Summary;
-            AppendSumChip(sb, "changed", "变更", s.Changed);
-            AppendSumChip(sb, "added", "新增", s.Added);
-            AppendSumChip(sb, "removed", "删除", s.Removed);
-            AppendSumChip(sb, "", "忽略", s.Ignored);
-            AppendSumChip(sb, "binary", "二进制", s.BinaryChanged);
-        }
-        else
-        {
-            sb.AppendLine("  <span class=\"sum-chip zero\">未提供（仅图 diff）</span>");
-        }
-
-        sb.AppendLine("  <span class=\"sum-sep\"></span>");
-        sb.AppendLine("  <span class=\"sum-label\">图 diff</span>");
-        var graphSummary = input.GraphDiff?.Summary;
-        if (graphSummary is not null)
-        {
-            var total = GraphSummaryTotal(graphSummary);
-            sb.Append("  <span class=\"sum-chip graph\">图 <b>+");
-            sb.Append(graphSummary.GraphsAdded);
-            sb.Append(" / −");
-            sb.Append(graphSummary.GraphsRemoved);
-            sb.AppendLine("</b></span>");
-            if (total == 0)
-            {
-                sb.AppendLine("  <span class=\"sum-chip ok\">无图差异</span>");
-            }
-            else
-            {
-                AppendSumChip(sb, "added", "节点 +", graphSummary.NodesAdded);
-                AppendSumChip(sb, "removed", "节点 −", graphSummary.NodesRemoved);
-                AppendSumChip(sb, "moved", "移动", graphSummary.NodesPositionChanged);
-                AppendSumChip(sb, "prop", "属性", graphSummary.NodesPropertyChanged);
-                AppendSumChip(sb, "pin", "pin", graphSummary.PinsAdded + graphSummary.PinsRemoved + graphSummary.PinsChanged);
-                AppendSumChip(sb, "link", "连线", graphSummary.LinksAdded + graphSummary.LinksRemoved);
-            }
-        }
-        else
-        {
-            sb.AppendLine("  <span class=\"sum-chip zero\">未提供图 diff 摘要（下方统计条由内置 diff 引擎计算）</span>");
-        }
-
-        sb.AppendLine("</div>");
-
         return sb.ToString();
     }
+
+    private static int SemanticTotal(DiffReport semantic) => semantic.Changes.Count;
 
     private static void AppendAssetCard(
         StringBuilder sb,
         string role,
+        string roleLabel,
         string assetPath,
         GraphExtractionResult result,
         GraphDocument document,
@@ -429,147 +518,61 @@ public static class GraphHtmlReport
         var logicalPath = string.IsNullOrEmpty(document.AssetPath)
             ? (string.IsNullOrEmpty(assetPath) ? "(未提供路径)" : assetPath)
             : document.AssetPath;
-        var sourceLabel = string.IsNullOrWhiteSpace(document.Source)
-            ? GraphConstants.SourceStaticExtrasDecoder
-            : document.Source;
+        var engine = string.IsNullOrEmpty(document.EngineVersion) ? "?" : document.EngineVersion;
 
-        sb.AppendLine("  <div class=\"asset-card\">");
-        sb.AppendLine("    <div class=\"asset-card-head\">");
-        sb.Append("      <span class=\"asset-role\">").Append(H(role)).AppendLine("</span>");
-        sb.Append("      <span class=\"kind-badge kind-real\">").Append(H(sourceLabel)).AppendLine("</span>");
-        if (result.IsSupported)
-        {
-            sb.AppendLine("      <span class=\"kind-badge kind-ok\">图解析可用</span>");
-        }
-        else
-        {
-            sb.AppendLine("      <span class=\"kind-badge kind-warn\">图解析不可用</span>");
-        }
-
+        sb.Append("  <div class=\"asset-card\">");
+        sb.Append("    <span class=\"asset-role ").Append(role == "BASE" ? "base" : "mine").Append("\">")
+            .Append(H(role)).Append(" <span class=\"role-label\">").Append(H(roleLabel)).AppendLine("</span></span>");
+        sb.Append("    <div class=\"asset-main\">");
+        sb.Append("      <span class=\"asset-file\" title=\"").Append(H(assetPath)).Append("\">")
+            .Append(H(string.IsNullOrEmpty(fileName) ? "(未提供文件名)" : fileName)).AppendLine("</span>");
+        sb.Append("      <span class=\"asset-path\" title=\"").Append(H(logicalPath)).Append("\">")
+            .Append(H(logicalPath)).AppendLine("</span>");
         sb.AppendLine("    </div>");
-        sb.Append("    <div class=\"asset-file\" title=\"").Append(H(assetPath)).Append("\">")
-            .Append(H(string.IsNullOrEmpty(fileName) ? "(未提供文件名)" : fileName)).AppendLine("</div>");
-        sb.Append("    <div class=\"asset-path\" title=\"").Append(H(logicalPath)).Append("\">")
-            .Append(H(logicalPath)).AppendLine("</div>");
-        sb.Append("    <div class=\"asset-side-stats\">图 ").Append(stats.Graphs)
+        sb.Append("    <span class=\"asset-stats\">图 ").Append(stats.Graphs)
             .Append(" · 节点 ").Append(stats.Nodes)
             .Append(" · pin ").Append(stats.Pins)
-            .Append(" · 有向连线 ").Append(stats.DirectedLinks)
-            .Append(" · 无向连线 ").Append(stats.UndirectedLinks)
-            .Append(" · 引擎 ").Append(H(string.IsNullOrEmpty(document.EngineVersion) ? "?" : document.EngineVersion))
-            .AppendLine("</div>");
+            .Append(" · 连线 ").Append(stats.DirectedLinks)
+            .Append(" · 引擎 ").Append(H(engine)).AppendLine("</span>");
+        sb.Append("    <span class=\"badge ").Append(result.IsSupported ? "ok" : "warn").Append("\">")
+            .Append(result.IsSupported ? "图解析可用" : "图解析不可用").AppendLine("</span>");
         sb.AppendLine("  </div>");
     }
 
-    private static void AppendSumChip(StringBuilder sb, string cssClass, string label, int value)
-    {
-        sb.Append("  <span class=\"sum-chip");
-        if (!string.IsNullOrEmpty(cssClass))
-            sb.Append(' ').Append(cssClass);
-        if (value == 0)
-            sb.Append(" zero");
-        sb.Append("\">").Append(H(label)).Append(" <b>").Append(value).AppendLine("</b></span>");
-    }
-
-    private static string BuildReportPanels(
-        GraphHtmlReportInput input,
-        GraphExtractionResult baseGraph,
-        GraphExtractionResult mineGraph,
+    private static string BuildInfoPanel(
         GraphDocument baseDoc,
         GraphDocument mineDoc,
-        GraphDocumentStats baseStats,
-        GraphDocumentStats mineStats,
-        IReadOnlyList<ReportWarning> warnings)
+        IReadOnlyList<ReportWarning> warnings,
+        DateTimeOffset generatedAt)
     {
+        var source = DetectSourceLabel(baseDoc, mineDoc);
+        var engine = DetectEngineVersion(baseDoc, mineDoc);
         var sb = new StringBuilder(8192);
-        AppendSemanticPanel(sb, input.SemanticDiff);
-        sb.AppendLine();
-        AppendWarningsPanel(sb, warnings);
-        sb.AppendLine();
-        AppendLimitsPanel(sb, baseDoc, mineDoc);
-        return sb.ToString();
-    }
+        sb.AppendLine("<div class=\"info-grid\">");
 
-    private static void AppendSemanticPanel(StringBuilder sb, DiffReport? semantic)
-    {
-        sb.AppendLine("<details class=\"report-details\" id=\"semanticPanel\">");
-        if (semantic is null)
-        {
-            sb.AppendLine("  <summary><span class=\"details-title\">语义 diff 摘要</span> <span class=\"details-meta\">未提供</span></summary>");
-            sb.AppendLine("  <div class=\"details-body\"><div class=\"details-empty\">本次报告未提供 YAML 对象层语义 diff 数据（仅图 diff 模式）。</div></div>");
-            sb.AppendLine("</details>");
-            return;
-        }
+        sb.AppendLine("  <section class=\"info-block\">");
+        sb.AppendLine("    <h4>报告信息</h4>");
+        sb.AppendLine("    <ul class=\"fact-list\">");
+        sb.Append("      <li><span class=\"muted\">数据来源</span><b>").Append(H(source)).AppendLine("</b></li>");
+        sb.Append("      <li><span class=\"muted\">引擎版本</span><b>").Append(H(engine)).AppendLine("</b></li>");
+        sb.Append("      <li><span class=\"muted\">生成时间</span><b>")
+            .Append(H(generatedAt.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture)))
+            .AppendLine("</b></li>");
+        sb.AppendLine("      <li><span class=\"muted\">报告形态</span><b>单文件 · 离线 · 无外部依赖</b></li>");
+        sb.AppendLine("      <li><span class=\"muted\">数据口径</span><b>graph-diff JSON v1 + 语义 diff 全量条目</b></li>");
+        sb.AppendLine("    </ul>");
+        sb.AppendLine("  </section>");
 
-        var summary = semantic.Summary;
-        sb.Append("  <summary><span class=\"details-title\">语义 diff 摘要</span> <span class=\"details-meta\">变更 ")
-            .Append(summary.Changed)
-            .Append(" · 新增 ").Append(summary.Added)
-            .Append(" · 删除 ").Append(summary.Removed)
-            .Append(" · 忽略 ").Append(summary.Ignored)
-            .Append(" · 二进制 ").Append(summary.BinaryChanged)
-            .AppendLine("</span></summary>");
-        sb.AppendLine("  <div class=\"details-body\">");
-
-        var sections = summary.Sections
-            .OrderByDescending(pair => pair.Value)
-            .ThenBy(pair => pair.Key, StringComparer.Ordinal)
-            .Take(SemanticSectionsLimit)
-            .ToList();
-        if (sections.Count > 0)
-        {
-            sb.AppendLine("    <table class=\"section-table\"><thead><tr><th>顶层路径段</th><th>差异数</th></tr></thead><tbody>");
-            foreach (var pair in sections)
-            {
-                sb.Append("      <tr><td class=\"key\">").Append(H(pair.Key))
-                    .Append("</td><td class=\"num\">").Append(pair.Value).AppendLine("</td></tr>");
-            }
-
-            sb.AppendLine("    </tbody></table>");
-        }
-
-        var changes = semantic.Changes.Where(entry => !entry.IsBinary).Take(SemanticChangesLimit).ToList();
-        if (changes.Count == 0)
-        {
-            sb.AppendLine("    <div class=\"details-empty\">没有非 binary 的变更路径（可能只有二进制载荷兜底字段变化）。</div>");
-        }
-        else
-        {
-            sb.Append("    <table class=\"change-table\"><thead><tr><th>路径</th><th>种类</th><th>基准值</th><th>对比值</th></tr></thead><tbody>");
-            sb.AppendLine();
-            foreach (var entry in changes)
-            {
-                var kind = KindName(entry.Kind);
-                sb.Append("      <tr><td class=\"path\" title=\"").Append(H(entry.Path)).Append("\">")
-                    .Append(H(entry.Path)).Append("</td><td class=\"kind-").Append(H(kind)).Append("\">")
-                    .Append(H(KindLabel(entry.Kind))).Append("</td><td class=\"val\">")
-                    .Append(H(DisplayValue(entry.BaseValue, DisplayValueLength))).Append("</td><td class=\"val val-changed\">")
-                    .Append(H(DisplayValue(entry.MineValue, DisplayValueLength))).AppendLine("</td></tr>");
-            }
-
-            sb.AppendLine("    </tbody></table>");
-            sb.Append("    <div class=\"details-empty\">仅展示前 ").Append(SemanticChangesLimit)
-                .AppendLine(" 条非 binary 变更路径；完整清单请使用 console / text / json 报告格式。</div>");
-        }
-
-        sb.AppendLine("  </div>");
-        sb.AppendLine("</details>");
-    }
-
-    private static void AppendWarningsPanel(StringBuilder sb, IReadOnlyList<ReportWarning> warnings)
-    {
-        sb.AppendLine("<details class=\"report-details\" id=\"warningsPanel\">");
-        sb.Append("  <summary><span class=\"details-title\">解析 warnings</span> <span class=\"details-meta\">")
-            .Append(warnings.Count).AppendLine(" 条</span></summary>");
-        sb.AppendLine("  <div class=\"details-body\">");
+        sb.AppendLine("  <section class=\"info-block\">");
+        sb.Append("    <h4>解析 warnings <span class=\"muted\">(").Append(warnings.Count).AppendLine(")</span></h4>");
         if (warnings.Count == 0)
         {
-            sb.AppendLine("    <div class=\"details-empty\">无解析警告：两侧图文档均按预期解析。</div>");
+            sb.AppendLine("    <div class=\"empty-note\">无解析警告：两侧数据均按预期解析。</div>");
         }
         else
         {
             sb.AppendLine("    <ul class=\"warn-list\">");
-            foreach (var warning in warnings)
+            foreach (var warning in warnings.Take(200))
             {
                 sb.Append("      <li><span class=\"warn-side\">[").Append(H(warning.Side)).Append("]</span><span class=\"warn-stage\">")
                     .Append(H(string.IsNullOrEmpty(warning.Stage) ? "(unknown)" : warning.Stage))
@@ -577,30 +580,33 @@ public static class GraphHtmlReport
             }
 
             sb.AppendLine("    </ul>");
+            if (warnings.Count > 200)
+            {
+                sb.Append("    <div class=\"empty-note\">仅列出前 200 条，共 ").Append(warnings.Count)
+                    .AppendLine(" 条。</div>");
+            }
         }
 
-        sb.AppendLine("  </div>");
-        sb.AppendLine("</details>");
-    }
+        sb.AppendLine("  </section>");
 
-    private static void AppendLimitsPanel(StringBuilder sb, GraphDocument baseDoc, GraphDocument mineDoc)
-    {
-        var source = DetectSourceLabel(baseDoc, mineDoc);
-        var engine = DetectEngineVersion(baseDoc, mineDoc);
-        sb.AppendLine("<details class=\"report-details\" id=\"limitsPanel\">");
-        sb.AppendLine("  <summary><span class=\"details-title\">数据来源与已知局限</span></summary>");
-        sb.AppendLine("  <div class=\"details-body\"><ul class=\"limits-list\">");
-        sb.Append("    <li><b>数据来源</b>：").Append(H(source))
+        sb.AppendLine("  <section class=\"info-block wide\">");
+        sb.AppendLine("    <h4>数据来源与已知局限</h4>");
+        sb.AppendLine("    <ul class=\"limits-list\">");
+        sb.Append("      <li><b>数据来源</b>：").Append(H(source))
             .AppendLine(" —— 离线静态解析 .uasset 中的图结构（节点 / pin / 连线 / tagged properties），不依赖引擎进程。</li>");
-        sb.AppendLine("    <li><b>仅支持编辑器保存的 loose .uasset</b>：cooked 包不保留节点 / pin 图数据，报告会降级为无图提示（档 3 显示降级原因）。</li>");
-        sb.AppendLine("    <li><b>非蓝图资产</b>（DataTable / 贴图 / 骨骼网格等）：没有 UEdGraph，档 2 / 档 3 显示“无图数据”，语义 diff 摘要仍正常展示。</li>");
-        sb.AppendLine("    <li><b>节点标题</b>为启发式展示（display-only），不参与 diff 判定；节点位置与属性来自序列化 tagged properties。</li>");
-        sb.AppendLine("    <li><b>pin 位置</b>按节点内行序排布（序列化数据不含 pin 像素坐标）；连线按逻辑 endpoint 去重后统计 added / removed。</li>");
-        sb.AppendLine("    <li><b>两条 diff 管线</b>：语义 diff 比较 YAML 对象层；图 diff 比较节点 / pin / 连线层。两者计数口径不同、互不替代。</li>");
-        sb.Append("    <li><b>版本假设</b>：解析器按引擎版本参数选择布局（本次：").Append(H(engine))
+        sb.AppendLine("      <li><b>仅支持编辑器保存的 loose .uasset</b>：cooked 包不保留节点 / pin 图数据，图页会降级为无图提示。</li>");
+        sb.AppendLine("      <li><b>非蓝图资产</b>（DataTable / 贴图 / 骨骼网格等）：没有 UEdGraph，节点列表与 Node Graph 显示无图数据；语义 diff 仍完整可浏览。</li>");
+        sb.AppendLine("      <li><b>节点标题</b>为启发式展示（display-only），不参与 diff 判定；节点位置与属性来自序列化 tagged properties。</li>");
+        sb.AppendLine("      <li><b>pin 位置</b>按节点内行序排布（序列化数据不含 pin 像素坐标）；连线按逻辑 endpoint 去重后统计 added / removed。</li>");
+        sb.AppendLine("      <li><b>两条 diff 管线</b>：语义 diff 比较 YAML 对象层；图 diff 比较节点 / pin / 连线层。两者计数口径不同、互不替代。</li>");
+        sb.AppendLine("      <li><b>二进制载荷兜底</b>：Payloads/Hash/Size 等字段属字节级兜底，可能包含序列化噪声，在语义页单独分组标注。</li>");
+        sb.Append("      <li><b>版本假设</b>：解析器按引擎版本参数选择布局（本次：").Append(H(engine))
             .AppendLine("），未知版本缺失 CustomVersion 时 fail-open + warning，关键布局不可识别时 fail-closed。</li>");
-        sb.AppendLine("  </ul></div>");
-        sb.AppendLine("</details>");
+        sb.AppendLine("    </ul>");
+        sb.AppendLine("  </section>");
+
+        sb.AppendLine("</div>");
+        return sb.ToString();
     }
 
     private static string BuildLevelNotice(
@@ -620,10 +626,10 @@ public static class GraphHtmlReport
             if (!mineOk)
                 parts.Add("对比侧：" + UnsupportedReason(mineGraph));
             var action = level3
-                ? "档 3 node graph 无法渲染"
-                : "档 2 节点列表可能不完整";
+                ? "Node Graph 无法渲染"
+                : "节点列表可能不完整";
             return Notice("warn",
-                "<b>图解析降级</b>：" + H(string.Join("；", parts)) + "。" + action + "；语义 diff 摘要仍正常展示。");
+                "<b>图解析降级</b>：" + H(string.Join("；", parts)) + "。" + action + "；语义 diff 仍完整可浏览。");
         }
 
         var hasGraphs = baseStats.Graphs > 0 || mineStats.Graphs > 0;
@@ -631,61 +637,42 @@ public static class GraphHtmlReport
         {
             return Notice("warn",
                 "<b>无图数据</b>：两侧图文档均没有可解析的函数图（可能不是蓝图，或为 cooked 包）。" +
-                (level3 ? "档 3 无法渲染 node graph。" : "档 2 没有可显示的节点列表。") +
-                "语义 diff 摘要仍正常展示。");
+                (level3 ? "Node Graph 无法渲染。" : "节点列表没有可显示的内容。") +
+                "语义 diff 仍完整可浏览。");
         }
 
         if (baseStats.Nodes + mineStats.Nodes == 0)
         {
             return Notice("info", level3
-                ? "<b>空图</b>：两侧函数图均无节点，档 3 渲染空状态（无 pin / 连线可对比）。"
-                : "<b>空图</b>：两侧函数图均无节点，档 2 没有节点可显示。");
+                ? "<b>空图</b>：两侧函数图均无节点，Node Graph 渲染空状态（无 pin / 连线可对比）。"
+                : "<b>空图</b>：两侧函数图均无节点，节点列表没有节点可显示。");
         }
 
         if (baseStats.Pins + mineStats.Pins == 0)
         {
             return Notice("info", level3
-                ? "<b>数据不足</b>：图文档不含 pin / 连线数据（可能为仅节点模式提取），档 3 只渲染节点位置，pin 与连线差异不可见。"
-                : "<b>数据不足</b>：图文档不含 pin / 连线数据（可能为仅节点模式提取），档 2 节点列表仍可用。");
+                ? "<b>数据不足</b>：图文档不含 pin / 连线数据（可能为仅节点模式提取），Node Graph 只渲染节点位置，pin 与连线差异不可见。"
+                : "<b>数据不足</b>：图文档不含 pin / 连线数据（可能为仅节点模式提取），节点列表仍可用。");
         }
 
         return string.Empty;
     }
 
     private static string Notice(string kind, string htmlBody)
-        => "      <div class=\"degrade-note " + kind + "\">" + htmlBody + "</div>\n";
+        => "      <div class=\"notice " + kind + "\">" + htmlBody + "</div>\n";
 
     // ------------------------------------------------------------------
     // 文本 / 值格式化工具
     // ------------------------------------------------------------------
 
-    private static int GraphSummaryTotal(GraphDiffSummary summary)
-        => summary.GraphsAdded + summary.GraphsRemoved + summary.NodesAdded + summary.NodesRemoved +
-           summary.NodesPositionChanged + summary.NodesPropertyChanged + summary.NodesPinChanged +
-           summary.NodesLinkChanged + summary.PinsAdded + summary.PinsRemoved + summary.PinsChanged +
-           summary.LinksAdded + summary.LinksRemoved;
-
-    private static string KindName(ChangeKind kind) => kind switch
+    private static string DisplayValue(object? value, int maxLength, out bool truncated)
     {
-        ChangeKind.Added => "added",
-        ChangeKind.Removed => "removed",
-        _ => "changed",
-    };
-
-    private static string KindLabel(ChangeKind kind) => kind switch
-    {
-        ChangeKind.Added => "新增",
-        ChangeKind.Removed => "删除",
-        _ => "变更",
-    };
-
-    private static string DisplayValue(object? value, int maxLength)
-    {
+        truncated = false;
         string text;
         switch (value)
         {
             case null:
-                return "(null)";
+                return "";
             case string s:
                 text = s;
                 break;
@@ -716,7 +703,14 @@ public static class GraphHtmlReport
                 break;
         }
 
-        return Truncate(EscapeLineBreaks(text), maxLength);
+        text = EscapeLineBreaks(text);
+        if (maxLength > 0 && text.Length > maxLength)
+        {
+            truncated = true;
+            text = text[..(maxLength - 3)] + "...";
+        }
+
+        return text;
     }
 
     private static string EscapeLineBreaks(string text)
@@ -726,15 +720,6 @@ public static class GraphHtmlReport
         return text.Replace("\r", "\\r", StringComparison.Ordinal)
             .Replace("\n", "\\n", StringComparison.Ordinal)
             .Replace("\t", "\\t", StringComparison.Ordinal);
-    }
-
-    private static string Truncate(string text, int maxLength)
-    {
-        if (maxLength <= 0 || text.Length <= maxLength)
-            return text;
-        if (maxLength <= 3)
-            return text[..maxLength];
-        return text[..(maxLength - 3)] + "...";
     }
 
     private static string BuildDocumentTitle(
@@ -799,7 +784,7 @@ public static class GraphHtmlReport
 
     /// <summary>
     /// HTML 文本/属性转义：只转义会破坏结构的 5 个 ASCII 字符，保留 UTF-8 中文原样
-    /// （报告 <c>charset=utf-8</c>；也便于 T4 用字符串断言检查中文降级文案）。
+    /// （报告 <c>charset=utf-8</c>；也便于测试用字符串断言检查中文降级文案）。
     /// </summary>
     private static string H(string? text)
     {

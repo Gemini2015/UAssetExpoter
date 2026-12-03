@@ -38,18 +38,29 @@ public class GraphCliTests
         Assert.True(File.Exists(outputPath), $"--format=html 未写出报告文件: {outputPath}");
         string html = File.ReadAllText(outputPath, Encoding.UTF8);
         Assert.StartsWith("<!doctype html>", html, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("data-tab=\"level2\"", html, StringComparison.Ordinal);
-        Assert.Contains("data-tab=\"level3\"", html, StringComparison.Ordinal);
-        Assert.Contains("<script id=\"graph-diff-data\" type=\"application/json\">", html, StringComparison.Ordinal);
-        Assert.DoesNotContain("http://", html, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("https://", html, StringComparison.OrdinalIgnoreCase);
-        Assert.True(Encoding.UTF8.GetByteCount(html) < 2.5 * 1024 * 1024, "HTML 报告应 < 2.5MB");
+
+        // v3：四个 tab（overview/semantic/level2/level3）+ 内嵌数据容器保留；零外链。
+        ReportTestUtil.AssertFourTabMarkers(html);
+        ReportTestUtil.AssertNoExternalReferences(html);
+        Assert.True(Encoding.UTF8.GetByteCount(html) < 600 * 1024,
+            $"v3 典型报告应 ≤600KB（目标 550KB），实际 {Encoding.UTF8.GetByteCount(html)}B");
 
         string json = CliBuildGuard.ExtractEmbeddedJson(html);
         using var document = JsonDocument.Parse(json);
         JsonElement root = document.RootElement;
         Assert.False(root.GetProperty("graphSummary").GetProperty("hasChanges").GetBoolean());
         Assert.Equal(4, root.GetProperty("base").GetProperty("document").GetProperty("graphs").GetArrayLength());
+
+        // 完整语义 diff 载荷：Player 对 = 2 Changed（含 1 条二进制 RawSerialHash）+ 1 Removed。
+        JsonElement semantic = root.GetProperty("semantic");
+        JsonElement changes = semantic.GetProperty("changes");
+        Assert.Equal(3, changes.GetArrayLength());
+        ReportTestUtil.AssertSemanticPayloadConsistent(semantic);
+        Assert.Equal(1, semantic.GetProperty("counts").GetProperty("binary").GetInt32());
+        Assert.Equal(1, semantic.GetProperty("counts").GetProperty("removed").GetInt32());
+        Assert.Contains(changes.EnumerateArray(), change =>
+            change.GetProperty("binary").GetBoolean()
+            && change.GetProperty("path").GetString()!.Contains("RawSerialHash", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -117,6 +128,16 @@ public class GraphCliTests
         string html = File.ReadAllText(outputPath, Encoding.UTF8);
         Assert.Contains("图解析降级", html, StringComparison.Ordinal);
         Assert.Contains("不是蓝图", html, StringComparison.Ordinal);
+        ReportTestUtil.AssertFourTabMarkers(html);
+
+        // 非蓝图资产仍内嵌完整语义 diff（不能只有图降级提示）。
+        string json = CliBuildGuard.ExtractEmbeddedJson(html);
+        using var document = JsonDocument.Parse(json);
+        JsonElement root = document.RootElement;
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("graphSummary").ValueKind);
+        JsonElement semantic = root.GetProperty("semantic");
+        Assert.True(semantic.GetProperty("changes").GetArrayLength() >= 1, "DT 非蓝图报告应包含完整语义差异");
+        ReportTestUtil.AssertSemanticPayloadConsistent(semantic);
     }
 
     [Fact]
@@ -292,6 +313,15 @@ internal static class CliBuildGuard
     }
 
     internal static (int ExitCode, string StdOut, string StdErr) RunCli(params string[] arguments)
+        => RunCli(environment: null, arguments);
+
+    /// <summary>
+    /// 启动 CLI 子进程（可附加环境变量，用于 --tortoise 重定向 %TEMP% 等）。
+    /// 固定注入 <c>UASSET_EXPORTER_DISABLE_GUI=1</c>，避免任何用例拉起外部 GUI（契约 §6）。
+    /// </summary>
+    internal static (int ExitCode, string StdOut, string StdErr) RunCli(
+        IReadOnlyDictionary<string, string>? environment,
+        params string[] arguments)
     {
         EnsureBuilt();
         Assert.True(File.Exists(TestPaths.MainExporterDll),
@@ -315,6 +345,13 @@ internal static class CliBuildGuard
 
         // 防止 legacy 行为在异常情况下拉起外部 GUI（与既有 CliTests 一致）。
         startInfo.Environment["UASSET_EXPORTER_DISABLE_GUI"] = "1";
+        if (environment is not null)
+        {
+            foreach (KeyValuePair<string, string> pair in environment)
+            {
+                startInfo.Environment[pair.Key] = pair.Value;
+            }
+        }
 
         using var process = Process.Start(startInfo)
                             ?? throw new InvalidOperationException("无法启动 dotnet 进程");
@@ -338,16 +375,7 @@ internal static class CliBuildGuard
         return (process.ExitCode, stdoutTask.GetAwaiter().GetResult(), stderrTask.GetAwaiter().GetResult());
     }
 
-    internal static string ExtractEmbeddedJson(string html)
-    {
-        const string marker = "<script id=\"graph-diff-data\" type=\"application/json\">";
-        int start = html.IndexOf(marker, StringComparison.Ordinal);
-        Assert.True(start >= 0, "HTML 报告缺少内嵌数据 script 标记");
-        start += marker.Length;
-        int end = html.IndexOf("</script>", start, StringComparison.Ordinal);
-        Assert.True(end > start, "HTML 报告内嵌数据 script 未正确闭合");
-        return html[start..end];
-    }
+    internal static string ExtractEmbeddedJson(string html) => ReportTestUtil.ExtractEmbeddedJson(html);
 
     private static void BuildDebugProject(string expectedDll)
     {

@@ -17,6 +17,10 @@ internal static class TestPaths
     public static readonly string MainExporterDll =
         Path.Combine(RepoRoot, "src", "UAssetExporter", "bin", "Debug", "net8.0", "UAssetExporter.dll");
 
+    /// <summary>HTML 报告内嵌资源源目录（体积预算测试读取仓库源文件而非构建产物）。</summary>
+    public static readonly string GraphViewerResourcesDir =
+        Path.Combine(RepoRoot, "src", "UAssetExporter", "Resources", "GraphViewer");
+
     public static string Fixture(string fileName) => Path.Combine(FixturesDir, fileName);
 
     /// <summary>取夹具路径；缺失时给出明确失败原因（夹具已提交到仓库，正常不会缺失）。</summary>

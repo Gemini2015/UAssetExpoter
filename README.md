@@ -39,20 +39,26 @@
 - 按对象模型递归比较（不是逐行文本 diff）：字典按键、列表按 `Owner/Name`、`Name` 或 `Name/Class`
   身份匹配；导出增删、属性改动、载荷变化分别归类。
 - 输出分区：`Added` / `Removed` / `Changed` / `Binary payload changes`，末尾给出汇总。
-- **蓝图 node graph diff（`--format=html`）**：额外静态解析蓝图图结构并生成单文件 HTML 报告：
-  - 档 2 节点列表 diff：节点增删/移动/属性变化；
-  - 档 3 node graph diff：节点 + pin + 连线的并排/叠加可视化，6 类变更高亮与 pin/连线明细；
-  - 图 diff 与语义 diff 并列展示；非蓝图/空图/cooked 资产自动降级并提示。
-- 退出码：`0` 无差异、`1` 有差异（语义 diff 或图 diff 任一有变化）、`2` 出错（报告模式；GUI 模式兼容旧行为恒返回 0）。
+- **完整 uasset diff 可视化（`--format=html` / `--tortoise`）**：单文件 HTML 报告，四个视图：
+  - **概览**：语义差异与图差异摘要、分类计数、前 10 条变更直达；
+  - **语义 diff**：**全部** Added/Removed/Changed/Binary/Ignored 条目，分组/搜索/过滤/复制路径（条目不截断；
+    单条展示值超过 400 字符会截断并标记 `valueTruncated`）；
+  - **节点列表**：节点增删/移动/属性变化（档 2）；
+  - **Node Graph**：节点 + pin + 连线并排/叠加可视化，6 类变更高亮、上一处/下一处、聚焦变更、搜索与明细（档 3）。
+  非蓝图/空图/cooked 资产自动降级并提示。
+- 退出码：`0` 无差异、`1` 有差异（语义 diff 或图 diff 任一有变化）、`2` 出错（报告模式；GUI/Tortoise 模式除参数错误（2）外恒返回 0）。
   忽略规则：`--ignore=<glob>`（可重复）、`--ignore-file=<path>`、`--ignore-payloads`（只作用于语义 diff，不影响图 diff）。
 
 ### 蓝图 node graph 可视化 diff
 
-`diff --format=html` 会在语义 diff 之外，**离线静态解析**两个资产的蓝图图数据（节点/pin/连线）并生成
-单文件自包含 HTML 报告：档 2 节点列表 diff + 档 3 node graph 并排/叠加 diff。无需 UE 编辑器、无外网依赖，
-双击即可在浏览器中查看；非蓝图/空图资产自动降级。详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
+`diff --format=html`（或 Tortoise 模式 `--tortoise`）会在语义 diff 之外，**离线静态解析**两个资产的蓝图图数据
+（节点/pin/连线）并生成单文件自包含 HTML 报告：概览 / 完整语义 diff / 节点列表 / Node Graph 四个视图。
+无需 UE 编辑器、无外网依赖，双击即可在浏览器中查看；非蓝图/空图资产自动降级。
+详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
 
-![Node Graph diff 示例：连线改指变更（+2/−2 连线）](docs/images/blueprint-graph-diff-level3.png)
+![概览：语义与图差异 dashboard](docs/images/blueprint-graph-diff-overview.png)
+
+![Node Graph diff：默认聚焦变更，显示连线变动与明细](docs/images/blueprint-graph-diff-level3.png)
 
 ## 快速开始
 
@@ -61,8 +67,12 @@
 双击 `UAssetExporter.exe`（或执行 `UAssetExporter setup`），自动注册为 TortoiseSVN / TortoiseGit
 的 `.uasset` / `.umap` diff viewer。配置成功后会弹出提示框。
 
-配置完成后，在 TortoiseSVN/TortoiseGit 中对资产执行 diff 时，会自动调用本工具比较（默认 GUI 模式：
-导出两份 YAML 后调用 TortoiseGUI / VS Code 展示；找不到 GUI 工具时自动降级为文本报告）。
+配置完成后，在 TortoiseSVN/TortoiseGit 中对资产执行 **Diff** 时，会生成**单文件 HTML 报告**并用系统默认浏览器打开：
+报告包含完整的 uasset 语义 diff（全部 Added/Removed/Changed/Binary/Ignored 条目）+ 蓝图 node graph diff
+（概览 / 语义 diff / 节点列表 / Node Graph 四个视图）。升级到本版本后请**重新运行一次 `UAssetExporter setup`**
+以迁移旧的 diff 命令；报告写入 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html`（同一资产对重复 diff 覆盖同一文件）。
+
+> 仍可通过 `diff --gui` 使用旧的外部 diff 工具模式（导出 YAML 后调用 TortoiseGUI/VS Code）。
 
 ## 命令行用法
 
@@ -75,8 +85,11 @@ UAssetExporter setup
 会写入以下命令（`.uasset` 与 `.umap` 各一条）：
 
 ```
-"<exe路径>" diff --base %base --mine %mine
+"<exe路径>" diff --base %base --mine %mine --tortoise
 ```
+
+`--tortoise` 模式：生成完整 HTML 报告并用默认浏览器打开；退出码恒 0（Tortoise 兼容）；
+环境变量 `UASSET_EXPORTER_DISABLE_GUI=1` 可禁止自动打开浏览器（仅生成报告）。
 
 ### export — 导出为 YAML
 
@@ -88,14 +101,15 @@ UAssetExporter export --asset=<path> --output=<path> [--blueprint-detail=<level>
 
 ```
 UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--engine-version=<ver>]
-                    [--format=<format>] [--output=<path>] [--quiet] [--gui]
+                    [--format=<format>] [--output=<path>] [--quiet] [--gui] [--tortoise]
                     [--ignore=<glob>...] [--ignore-file=<path>] [--ignore-payloads]
 ```
 
-- 不指定 `--format/--output/--quiet/--gui`：GUI 模式（兼容 Tortoise；退出码恒 0）。
+- 不指定 `--format/--output/--quiet/--gui/--tortoise`：旧 GUI 模式（兼容旧版 Tortoise 注册；退出码恒 0）。
 - 指定 `--format=console|text|markdown|json|html`：报告模式（不启动 GUI；退出码 0/1/2）。
-  `html` 生成单文件自包含可视化报告（档 2 节点列表 + 档 3 node graph；见
+  `html` 生成单文件自包含可视化报告（完整语义 diff + 节点列表 + node graph；见
   [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)）。
+- `--tortoise`：生成 HTML 报告并自动用默认浏览器打开（Tortoise 集成用；与 `--format/--output/--quiet/--gui` 互斥；退出码恒 0）。
 - `--quiet`：只返回退出码，不输出内容。
 - `--gui`：强制 GUI 模式。
 - `--output=<path>`：把报告写入文件；单独出现时默认 text 格式（`.html`/`.htm` 结尾时自动按 html 处理）。
@@ -113,6 +127,7 @@ UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--
 | `--format=<format>` | diff 报告格式：console \| text \| markdown \| json \| html | - |
 | `--quiet` | diff 只返回退出码 | - |
 | `--gui` | diff 强制外部 GUI 工具 | - |
+| `--tortoise` | Tortoise 集成模式：生成 HTML 报告并用默认浏览器打开（退出码恒 0；`UASSET_EXPORTER_DISABLE_GUI=1` 可禁止打开） | - |
 | `--ignore=<glob>` | diff 忽略规则（可重复；`*`/`?` 通配） | - |
 | `--ignore-file=<path>` | diff 忽略规则文件（每行一条，`#` 注释） | - |
 | `--ignore-payloads` | 忽略所有二进制载荷兜底差异 | - |
@@ -163,6 +178,13 @@ UAssetExporter diff --base=BP_old.uasset --mine=BP_new.uasset --format=html --ou
 # --output 以 .html 结尾时自动按 html 处理
 UAssetExporter diff --base=BP_old.uasset --mine=BP_new.uasset --output=bp-diff.html
 
+# Tortoise 集成模式：生成报告并用默认浏览器打开（退出码恒 0）
+UAssetExporter diff --base=BP_old.uasset --mine=BP_new.uasset --tortoise
+
+# 只想生成报告、不自动打开浏览器（测试/无头场景）
+$env:UASSET_EXPORTER_DISABLE_GUI = '1'
+UAssetExporter diff --base=BP_old.uasset --mine=BP_new.uasset --tortoise
+
 # 只看退出码（CI 门禁）
 UAssetExporter diff --base=old.uasset --mine=new.uasset --quiet
 ```
@@ -185,7 +207,7 @@ UAssetExporter diff --base=old.uasset --mine=new.uasset --quiet
 # Debug 编译
 dotnet build src/UAssetExporter/UAssetExporter.csproj
 
-# 运行测试（xUnit，102 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/`--gui` 互斥、蓝图图提取/图 diff/HTML 报告等）
+# 运行测试（xUnit，119 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、蓝图图提取/图 diff/HTML 报告等）
 dotnet test tests/UAssetExporter.Tests/UAssetExporter.Tests.csproj
 
 # Release 编译 + 打包（推荐）
@@ -207,9 +229,12 @@ publish.bat
   MovieScene 动画通道为通道级摘要（可检测变化，不逐关键帧展开）。
 - **蓝图 node graph diff**：仅支持**编辑器保存**的 loose `.uasset`（cooked/发布包图数据被剥离）；
   实测 UE 5.6.1；`--ignore*` 忽略规则只作用于语义 diff、不影响图 diff；节点标题为启发式展示，
-  不参与差异判定；超大蓝图（上千节点）渲染性能有限。**大图可读性**：档 3 默认按整图 Fit，节点多时
-  视图缩放很小；可滚轮缩放/拖拽，或勾选“只看有变更的节点”后再查看/`Fit`。
-- GUI 模式依赖系统已安装 TortoiseSVN / TortoiseGit / VS Code 之一。
+  不参与差异判定；超大蓝图（上千节点）渲染性能有限。**大图可读性**：Node Graph 默认聚焦变更包围盒，
+  可 `F` 聚焦变更、`[`/`]` 上一处/下一处、滚轮缩放/拖拽，或 `0` 看全图。
+- **Tortoise 模式（`--tortoise`）**：报告写在 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html` 并用默认浏览器打开；
+  同一资产对重复 diff 覆盖同一文件；设置 `UASSET_EXPORTER_DISABLE_GUI=1` 可禁止自动打开（只生成报告）。
+  升级后需重新运行 `UAssetExporter setup` 以迁移旧注册命令。
+- 旧外部 GUI 模式（`--gui`）依赖系统已安装 TortoiseSVN / TortoiseGit / VS Code 之一。
 
 ## 技术架构
 
@@ -224,14 +249,18 @@ publish.bat
 
 ```
 src/UAssetExporter/
-├── Program.cs                 # CLI（setup/export/diff）
+├── Program.cs                 # CLI（setup/export/diff；含 --format=html 与 --tortoise）
 ├── Exporters/                 # 资产导出器（Generic / Blueprint）+ 包载荷/兜底 hash
 ├── Converters/                # PropertyData → 可序列化对象、引用解析、确定性格式化
 ├── Diff/                      # 对象树 diff 引擎、路径、忽略规则、格式化器、解析看门狗
 ├── BlueprintGraph/            # 蓝图图数据静态解码（Extras/pin/连线）、图语义 diff、HTML 报告渲染
-├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（模板/JS/CSS，无外部依赖）
+├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入）
 └── DiffToolFinder.cs / TortoiseDiffSetup.cs   # 外部 GUI diff 工具与 Tortoise 注册
+tools/graph-viewer/            # HTML 报告前端可读源码 + terser/csso 压缩脚本（改 UI 时改这里）
 ```
+
+> HTML 报告前端：`Resources/GraphViewer/` 是压缩产物；可读源码与压缩脚本在 `tools/graph-viewer/`，
+> 修改 UI 后在该目录执行 `npm install && node minify.mjs` 重新生成资源（见 `tools/graph-viewer/README.md`）。
 
 ## License
 

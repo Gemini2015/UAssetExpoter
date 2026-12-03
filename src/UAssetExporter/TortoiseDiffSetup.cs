@@ -20,10 +20,19 @@ public static class TortoiseDiffSetup
     /// <summary>注册的扩展名（.uasset 资产与 .umap 地图）。</summary>
     private static readonly string[] Extensions = { ".uasset", ".umap" };
 
+    /// <summary>
+    /// 构造注册到 TortoiseSVN/TortoiseGit Diff Viewer 的命令行：
+    /// <c>"&lt;exe&gt;" diff --base %base --mine %mine --tortoise</c>（Tortoise 以 %base/%mine 传入两侧临时路径）。
+    /// </summary>
+    public static string BuildDiffViewerCommand(string exePath)
+    {
+        return $"\"{exePath}\" diff --base %base --mine %mine --tortoise";
+    }
+
     public static int Run()
     {
         var exePath = Environment.ProcessPath ?? AppContext.BaseDirectory;
-        var diffCommand = $"\"{exePath}\" diff --base %base --mine %mine";
+        var diffCommand = BuildDiffViewerCommand(exePath);
 
         var results = new List<string>();
 
@@ -38,15 +47,17 @@ public static class TortoiseDiffSetup
             var message = $"已成功注册为以下工具的 .uasset/.umap Diff Viewer：\n\n" +
                           $"  {string.Join("、", results)}\n\n" +
                           $"扩展名：{string.Join("、", Extensions)}\n\n" +
-                          $"命令：\n{diffCommand}";
+                          $"命令：\n{diffCommand}\n\n" +
+                          $"说明：对这些扩展名执行 Diff 时，工具会生成完整 HTML 报告（语义 diff + 图 diff）并用默认浏览器打开。";
             Console.WriteLine(message);
             MessageBoxW(IntPtr.Zero, message, "UAssetExporter 配置成功", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
 
         var errorMessage = "未检测到 TortoiseSVN 或 TortoiseGit，无法自动配置。\n\n" +
-                           $"请手动在 Diff Viewer 设置中添加 {string.Join(" / ", Extensions)} 扩展名的处理工具：\n" +
-                           $"{diffCommand}";
+                           $"请手动在 TortoiseSVN / TortoiseGit 的 Diff Viewer 设置中添加 {string.Join(" / ", Extensions)} 扩展名的处理工具：\n\n" +
+                           $"{diffCommand}\n\n" +
+                           $"说明：该命令会生成完整 HTML 报告（语义 diff + 图 diff）并用默认浏览器打开。";
         Console.Error.WriteLine(errorMessage);
         MessageBoxW(IntPtr.Zero, errorMessage, "UAssetExporter 配置失败", MB_OK | MB_ICONERROR);
         return 1;

@@ -1,128 +1,13 @@
-<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="generator" content="UAssetExporter GraphHtmlReport">
-<title>{{DOC_TITLE}}</title>
-<style>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="UAssetExporter GraphHtmlReport"><title>{{DOC_TITLE}}</title><style>
 {{STYLES}}
-</style>
-</head>
-<body>
-<div class="app">
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark">BP<span>DIFF</span></div>
-      <div class="brand-text">
-        <h1>UAsset Blueprint Graph Diff <span class="source-badge">{{SOURCE_BADGE}}</span></h1>
-        <p>档 2 节点列表 diff · 档 3 node-graph diff · 单文件自包含离线报告（无外部依赖）</p>
-      </div>
-    </div>
-
-    <nav class="tabs" role="tablist">
-      <button class="tab" id="tabLevel2" role="tab" data-tab="level2" aria-selected="false"
-              title="档 2 · 节点列表 diff" data-label="档 2 · 节点列表 diff">
-        <span class="tab-index">档 2</span>
-        <span class="tab-text">
-          <span class="tab-name">节点列表 diff</span>
-          <span class="tab-hint">节点级增删改 · 不重建 pin / 连线</span>
-        </span>
-      </button>
-      <button class="tab" id="tabLevel3" role="tab" data-tab="level3" aria-selected="false"
-              title="档 3 · Node Graph diff" data-label="档 3 · Node Graph diff">
-        <span class="tab-index">档 3</span>
-        <span class="tab-text">
-          <span class="tab-name">Node Graph diff</span>
-          <span class="tab-hint">节点 + pin + 连线拓扑 · 并排 / 叠加</span>
-        </span>
-      </button>
-    </nav>
-
-    <div class="report-meta" id="reportMeta">{{REPORT_META}}</div>
-  </header>
-
-  <div id="globalStats" class="global-stats"></div>
-  <div id="reportPanels" class="report-panels">{{REPORT_PANELS}}</div>
-
-  <main class="main">
-    <section id="viewLevel2" class="view" role="tabpanel">
-      <div class="view-toolbar">
-        <div class="toolbar-left">
-          <label class="field-label" for="graphSelect2">函数图</label>
-          <select id="graphSelect2" class="select"></select>
-          <span class="toolbar-sep"></span>
-          <div class="filter-group" id="filterGroup">
-            <button class="chip-btn active" data-filter="all">全部</button>
-            <button class="chip-btn" data-filter="added">新增</button>
-            <button class="chip-btn" data-filter="removed">删除</button>
-            <button class="chip-btn" data-filter="changed">修改</button>
-          </div>
-          <label class="check"><input type="checkbox" id="hideUnchanged2" checked> 隐藏未变更</label>
-          <span class="toolbar-sep"></span>
-          <input id="search2" class="search" type="search" placeholder="搜索标题 / 类名 / exportName" autocomplete="off">
-        </div>
-        <div id="blindspot2" class="blindspot"></div>
-      </div>
+</style></head><body><div class="app"><header class="topbar"><div class="brand"><span class="logo">UAsset <b>Diff</b></span><span class="source-badge" title="图数据来源">{{SOURCE_BADGE}}</span></div><nav class="tabs" id="tabs" role="tablist"><button class="tab active" role="tab" data-tab="overview" aria-selected="true" title="快捷键 1"><span class="tab-key">1</span>概览</button><button class="tab" role="tab" data-tab="semantic" aria-selected="false" title="快捷键 2"><span class="tab-key">2</span>语义 diff</button><button class="tab" role="tab" data-tab="level2" aria-selected="false" title="快捷键 3"><span class="tab-key">3</span>节点列表<span class="tab-tag">档 2</span></button><button class="tab" role="tab" data-tab="level3" aria-selected="false" title="快捷键 4"><span class="tab-key">4</span>Node Graph<span class="tab-tag">档 3</span></button></nav><div class="topbar-right"><div id="statChips" class="stat-chips" aria-live="polite"></div><button id="infoBtn" class="ghost-btn" type="button" aria-expanded="false">说明 / 局限</button></div></header><div class="asset-bar" id="assetBar">{{HEADER_META}}</div><div id="infoPanel" class="info-panel hidden">{{INFO_PANEL}}</div><main class="main"><section id="viewOverview" class="view" data-view="overview" role="tabpanel"><div class="dash"><section class="card" id="overviewSemantic" aria-label="语义 diff 摘要"></section><section class="card" id="overviewGraph" aria-label="图 diff 摘要"></section></div></section><section id="viewSemantic" class="view hidden" data-view="semantic" role="tabpanel"><div class="toolbar"><input id="semSearch" class="search" type="search" placeholder="搜索 path / 值（/）" autocomplete="off" aria-label="搜索语义差异"><div class="chips" id="semChips" role="group" aria-label="语义差异分类"></div><label class="check"><input type="checkbox" id="hideBinary"> 仅非二进制</label><span class="toolbar-note" id="semNote"></span><span class="sr-only">完整语义差异列表：支持关键字搜索、类别过滤 chips、复制路径按钮与可折叠分组；全部条目可浏览不截断。</span></div><div id="semList" class="sem-list"></div></section><section id="viewLevel2" class="view hidden" data-view="level2" role="tabpanel"><div class="toolbar"><label class="field-label" for="graphSelect2">函数图</label><select id="graphSelect2" class="select"></select><div class="chips" id="filter2" role="group" aria-label="节点筛选"><button class="chip-btn active" data-filter="all">全部</button><button class="chip-btn" data-filter="added">新增</button><button class="chip-btn" data-filter="removed">删除</button><button class="chip-btn" data-filter="changed">修改</button></div><label class="check"><input type="checkbox" id="hideUnchanged2" checked> 隐藏未变更</label><input id="search2" class="search" type="search" placeholder="搜索标题 / 类名 / exportName" autocomplete="off" aria-label="搜索节点"><span class="toolbar-note" id="blindspot2"></span></div>
       {{LEVEL2_NOTICE}}
-      <div class="level2-body">
-        <div class="list-panel">
-          <div class="list-head" id="listHead"></div>
-          <div class="list-scroll" id="listScroll"></div>
-        </div>
-        <aside class="detail-panel" id="detail2"></aside>
-      </div>
-    </section>
-
-    <section id="viewLevel3" class="view hidden" role="tabpanel">
-      <div class="view-toolbar graph-toolbar">
-        <div class="toolbar-left">
-          <label class="field-label" for="graphSelect3">函数图</label>
-          <select id="graphSelect3" class="select"></select>
-          <span class="toolbar-sep"></span>
-          <div class="seg" id="modeToggle">
-            <button class="seg-btn active" data-mode="side">并排 Side-by-side</button>
-            <button class="seg-btn" data-mode="overlay">叠加 Overlay</button>
-          </div>
-          <label class="check"><input type="checkbox" id="onlyChanged3"> 只看有变更的节点</label>
-        </div>
-        <div class="toolbar-right">
-          <button class="icon-btn" id="zoomOut" title="缩小" aria-label="缩小">−</button>
-          <span id="zoomLabel" class="zoom-label">100%</span>
-          <button class="icon-btn" id="zoomIn" title="放大" aria-label="放大">+</button>
-          <button class="icon-btn wide" id="fitView" title="适应窗口">Fit</button>
-        </div>
-      </div>
+      <div class="split"><div class="list-panel"><div class="list-head" id="listHead"></div><div class="list-scroll" id="listScroll"></div></div><aside class="detail-panel" id="detail2" aria-label="节点明细"></aside></div></section><section id="viewLevel3" class="view hidden" data-view="level3" role="tabpanel"><div class="toolbar graph-toolbar"><label class="field-label" for="graphSelect3">函数图</label><select id="graphSelect3" class="select"></select><div class="seg" id="modeToggle" role="group" aria-label="布局模式"><button class="seg-btn active" data-mode="side">并排</button><button class="seg-btn" data-mode="overlay">叠加</button></div><label class="check"><input type="checkbox" id="onlyChanged3"> 只看变更</label><span class="toolbar-sep"></span><button class="ghost-btn" id="prevChange" type="button" title="上一处变更（[）">◀ 变更</button><span id="changeIdx" class="change-idx">0 / 0</span><button class="ghost-btn" id="nextChange" type="button" title="下一处变更（]）">▶</button><button class="ghost-btn" id="focusChanges" type="button" title="聚焦变更包围盒（F）">聚焦变更</button><button class="ghost-btn" id="fitView" type="button" title="看全图（0）">看全图</button><span class="toolbar-sep"></span><button class="icon-btn" id="zoomOut" type="button" title="缩小（−）" aria-label="缩小">−</button><span id="zoomLabel" class="zoom-label">100%</span><button class="icon-btn" id="zoomIn" type="button" title="放大（+）" aria-label="放大">+</button><input id="search3" class="search" type="search" placeholder="搜索节点，Enter 定位（/）" autocomplete="off" aria-label="搜索图节点"><span class="toolbar-note" id="graphNote"></span><button class="ghost-btn" id="toggleDetail3" type="button" aria-expanded="false" title="显示/隐藏明细面板">明细</button></div>
       {{LEVEL3_NOTICE}}
-      <div class="graph-body">
-        <div class="graph-stage" id="graphStage"></div>
-        <aside class="detail-panel" id="detail3"></aside>
-      </div>
-      <div class="legend" id="legend3"></div>
-    </section>
-  </main>
-
-  <footer class="footer">
-    <span id="engineInfo"></span>
-    <span id="matchInfo"></span>
-    <span id="warnInfo"></span>
-  </footer>
-</div>
-
-<div id="bootError" class="boot-error hidden"></div>
-<noscript>
-  <div class="noscript-warning">
-    本报告的可视化需要浏览器启用 JavaScript；未启用时仍可查看页首统计摘要与内嵌数据。
-  </div>
-</noscript>
-
-<!-- 单文件报告数据：由 GraphHtmlReport.Render 生成，JSON 中的 "<\/" 已转义，不会被 script 标签提前闭合。 -->
-<script id="graph-diff-data" type="application/json">{{DATA_JSON}}</script>
-<script>
+      <div class="graph-body" id="graphBody"><div class="graph-stage" id="graphStage"></div><aside class="detail-panel collapsed" id="detail3" aria-label="节点明细"></aside></div><div class="legend" id="legend3"></div></section></main><footer class="footer"><span id="engineInfo"></span><span id="footerMatch"></span><span id="footerWarn"></span><span class="footer-hint">1-4 切页 · +/− 缩放 · 0 全图 · F 聚焦变更 · [ ] 上/下一处 · Esc 清除 · / 搜索</span></footer></div><div id="bootError" class="boot-error hidden" role="alert"></div><div id="toast" class="toast hidden" role="status"></div><noscript><div class="noscript-warning">
+    本报告的可视化需要浏览器启用 JavaScript；未启用时仍可阅读页首资产信息、降级提示与内嵌数据。
+  </div></noscript><script id="graph-diff-data" type="application/json">{{DATA_JSON}}</script><script>
 {{DIFF_JS}}
-</script>
-<script>
+</script><script>
 {{APP_JS}}
-</script>
-</body>
-</html>
+</script></body></html>
