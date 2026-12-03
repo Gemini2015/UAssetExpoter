@@ -5,85 +5,194 @@ using Microsoft.Win32;
 namespace UAssetExporter;
 
 /// <summary>
-/// 按优先级查找系统中可用的可视化 diff 工具并启动比较。
+/// 按优先级查找系统中可用的可视化 diff 工具并启动文件比较：
+/// TortoiseSVN -&gt; TortoiseGit -&gt; VS Code。
 /// </summary>
 [SupportedOSPlatform("windows")]
 public static class DiffToolFinder
 {
+    private const string TortoiseSvnKey = @"SOFTWARE\TortoiseSVN";
+    private const string TortoiseGitKey = @"SOFTWARE\TortoiseGit";
+    private const string TortoiseProcFileName = "TortoiseProc.exe";
+
     /// <summary>
-    /// 查找 diff 工具并启动文件比较。成功返回 true，找不到工具返回 false。
+    /// 查找 diff 工具并启动文件比较。
+    /// 成功启动返回 true；系统中找不到可用工具返回 false；
+    /// 找到工具但启动失败时抛出 <see cref="InvalidOperationException"/>（由调用方降级处理）。
     /// </summary>
     public static bool LaunchDiff(string basePath, string minePath)
     {
-        // 尝试 TortoiseSVN
-        var tortoiseSvnPath = GetRegistryValue(
-            @"SOFTWARE\TortoiseSVN", "ProcPath");
-        if (tortoiseSvnPath != null && File.Exists(tortoiseSvnPath))
+        ArgumentException.ThrowIfNullOrEmpty(basePath);
+        ArgumentException.ThrowIfNullOrEmpty(minePath);
+
+        if (!File.Exists(basePath))
+            throw new FileNotFoundException("找不到 base 文件", basePath);
+        if (!File.Exists(minePath))
+            throw new FileNotFoundException("找不到 mine 文件", minePath);
+
+        var candidates = new List<DiffToolCandidate>();
+
+        var tortoiseSvn = FindTortoiseProc(TortoiseSvnKey, "TortoiseSVN");
+        if (tortoiseSvn is not null)
         {
-            LaunchTortoiseProc(tortoiseSvnPath, basePath, minePath);
-            return true;
+            candidates.Add(new DiffToolCandidate(
+                tortoiseSvn,
+                $"/command:diff /path:\"{basePath}\" /path2:\"{minePath}\"",
+                "TortoiseSVN"));
         }
 
-        // 尝试 TortoiseGit
-        var tortoiseGitPath = GetRegistryValue(
-            @"SOFTWARE\TortoiseGit", "ProcPath");
-        if (tortoiseGitPath != null && File.Exists(tortoiseGitPath))
+        var tortoiseGit = FindTortoiseProc(TortoiseGitKey, "TortoiseGit");
+        if (tortoiseGit is not null)
         {
-            LaunchTortoiseProc(tortoiseGitPath, basePath, minePath);
-            return true;
+            candidates.Add(new DiffToolCandidate(
+                tortoiseGit,
+                $"/command:diff /path:\"{basePath}\" /path2:\"{minePath}\"",
+                "TortoiseGit"));
         }
 
-        // 尝试 VS Code
-        if (TryFindInPath("code"))
+        var vsCode = FindVsCode();
+        if (vsCode is not null)
         {
-            Process.Start(new ProcessStartInfo
+            candidates.Add(new DiffToolCandidate(
+                vsCode,
+                $"--diff \"{basePath}\" \"{minePath}\"",
+                "VS Code"));
+        }
+
+        var failures = new List<Exception>();
+        foreach (var candidate in candidates)
+        {
+            try
             {
-                FileName = "code",
-                Arguments = $"--diff \"{basePath}\" \"{minePath}\"",
-                UseShellExecute = false,
-            });
-            return true;
+                if (TryStart(candidate.FileName, candidate.Arguments))
+                    return true;
+
+                failures.Add(new InvalidOperationException($"{candidate.DisplayName}: 进程未能启动"));
+            }
+            catch (Exception exception)
+            {
+                failures.Add(new InvalidOperationException($"{candidate.DisplayName}: {exception.Message}", exception));
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "找到 diff 工具但启动失败: " + string.Join("; ", failures.Select(failure => failure.Message)),
+                new AggregateException(failures));
         }
 
         return false;
     }
 
-    private static void LaunchTortoiseProc(string procPath, string basePath, string minePath)
+    private static bool TryStart(string fileName, string arguments)
     {
-        Process.Start(new ProcessStartInfo
+        using var process = Process.Start(new ProcessStartInfo
         {
-            FileName = procPath,
-            Arguments = $"/command:diff /path:\"{minePath}\" /path2:\"{basePath}\"",
+            FileName = fileName,
+            Arguments = arguments,
             UseShellExecute = false,
         });
+
+        return process is not null;
     }
 
-    private static string? GetRegistryValue(string subKey, string valueName)
+    private static string? FindTortoiseProc(string productRegistryKey, string productName)
     {
-        // 先查 64 位，再查 32 位
-        using var key = Registry.LocalMachine.OpenSubKey(subKey)
-            ?? Registry.LocalMachine.OpenSubKey(subKey.Replace(@"SOFTWARE\", @"SOFTWARE\WOW6432Node\"));
-        return key?.GetValue(valueName) as string;
+        var procPath = ReadRegistryValue(Registry.LocalMachine, productRegistryKey, "ProcPath")
+            ?? ReadRegistryValue(Registry.CurrentUser, productRegistryKey, "ProcPath")
+            ?? ReadRegistryValue(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\" + productName, "ProcPath")
+            ?? ReadRegistryValue(Registry.CurrentUser, @"SOFTWARE\WOW6432Node\" + productName, "ProcPath");
+
+        if (IsExistingFile(procPath))
+            return procPath;
+
+        foreach (var programFilesRoot in EnumerateProgramFilesRoots())
+        {
+            var candidate = Path.Combine(programFilesRoot, productName, "bin", TortoiseProcFileName);
+            if (IsExistingFile(candidate))
+                return candidate;
+        }
+
+        return null;
     }
 
-    private static bool TryFindInPath(string executable)
+    private static string? ReadRegistryValue(RegistryKey hive, string subKey, string valueName)
     {
         try
         {
-            var process = Process.Start(new ProcessStartInfo
-            {
-                FileName = "where",
-                Arguments = executable,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                CreateNoWindow = true,
-            });
-            process?.WaitForExit();
-            return process?.ExitCode == 0;
+            using var key = hive.OpenSubKey(subKey);
+            return key?.GetValue(valueName) as string;
         }
-        catch
+        catch (Exception exception) when (exception is System.Security.SecurityException or UnauthorizedAccessException or IOException)
         {
-            return false;
+            // 注册表探测失败（权限/重定向）不应中断工具发现，继续尝试其它候选。
+            return null;
         }
     }
+
+    private static IEnumerable<string> EnumerateProgramFilesRoots()
+    {
+        yield return Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        yield return Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+    }
+
+    private static string? FindVsCode()
+    {
+        var fromPath = FindOnPath("code");
+        if (fromPath is not null)
+            return fromPath;
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrEmpty(localAppData))
+        {
+            var candidate = Path.Combine(localAppData, "Programs", "Microsoft VS Code", "Code.exe");
+            if (IsExistingFile(candidate))
+                return candidate;
+        }
+
+        foreach (var programFilesRoot in EnumerateProgramFilesRoots())
+        {
+            var candidate = Path.Combine(programFilesRoot, "Microsoft VS Code", "Code.exe");
+            if (IsExistingFile(candidate))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    /// <summary>在 PATH 中查找可执行文件（只认 .exe，避免 .cmd 需要 shell 执行的问题）。</summary>
+    private static string? FindOnPath(string executable)
+    {
+        var pathVariable = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(pathVariable))
+            return null;
+
+        foreach (var rawDirectory in pathVariable.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var directory = rawDirectory.Trim().Trim('"');
+            if (directory.Length == 0)
+                continue;
+
+            try
+            {
+                var candidate = Path.Combine(directory, executable + ".exe");
+                if (IsExistingFile(candidate))
+                    return candidate;
+            }
+            catch (ArgumentException)
+            {
+                // PATH 中存在非法路径项，跳过。
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsExistingFile(string? path)
+    {
+        return !string.IsNullOrEmpty(path) && File.Exists(path);
+    }
+
+    private sealed record DiffToolCandidate(string FileName, string Arguments, string DisplayName);
 }

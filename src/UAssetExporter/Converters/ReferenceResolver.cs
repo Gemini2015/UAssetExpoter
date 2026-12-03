@@ -63,7 +63,7 @@ public class ReferenceResolver
     {
         var import = index.ToImport(_asset);
         if (import == null)
-            return $"<unresolved_import:{index.Index}>";
+            return $"<unresolved_import:{index.Index.ToString(System.Globalization.CultureInfo.InvariantCulture)}>";
 
         var parts = new List<string>();
         parts.Add(import.ObjectName.ToString());
@@ -92,7 +92,7 @@ public class ReferenceResolver
     {
         var export = index.ToExport(_asset);
         if (export == null)
-            return $"<unresolved_export:{index.Index}>";
+            return $"<unresolved_export:{index.Index.ToString(System.Globalization.CultureInfo.InvariantCulture)}>";
 
         return export.ObjectName.ToString();
     }
@@ -118,6 +118,18 @@ public class ReferenceResolver
         }
 
         return "Unknown";
+    }
+
+    /// <summary>
+    /// 获取所有 Import 条目的路径列表（去重 + Ordinal 排序，契约 A 确定性要求）
+    /// </summary>
+    public List<string> GetAllImportPathsSortedDistinct()
+    {
+        return GetAllImportPaths()
+            .Where(p => !string.IsNullOrEmpty(p) && p != "None")
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
     }
 
     /// <summary>

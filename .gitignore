@@ -26,3 +26,6 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 .DS_Store
+
+## Local agent artifacts / scratch outputs
+artifacts/

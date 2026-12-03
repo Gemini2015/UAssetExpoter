@@ -1,13 +1,12 @@
-using System.Security.Cryptography;
 using UAssetAPI;
 using UAssetAPI.ExportTypes;
-using UAssetAPI.PropertyTypes.Structs;
 using UAssetExporter.Converters;
 
 namespace UAssetExporter.Exporters;
 
 /// <summary>
-/// 通用资产导出器，遍历所有 Export 的属性
+/// 通用资产导出器，遍历所有 Export 的属性。
+/// 契约 A：顶部 Package/Payloads/Imports；每个导出条目带 Extras/RawData/RawSerial 兜底 hash。
 /// </summary>
 public class GenericExporter : IAssetExporter
 {
@@ -15,83 +14,117 @@ public class GenericExporter : IAssetExporter
     {
         var resolver = new ReferenceResolver(asset);
         var converter = new PropertyConverter(asset, resolver);
+        using var rawReader = new RawByteReader(asset.FilePath);
 
         var result = new Dictionary<string, object?>
         {
-            ["AssetPath"] = GetAssetPath(asset),
-            ["AssetClass"] = GetAssetClass(asset, resolver),
+            ["AssetPath"] = AssetExportCommon.GetAssetPath(asset),
+            ["AssetClass"] = AssetExportCommon.GetAssetClass(asset, resolver),
             ["EngineVersion"] = asset.GetEngineVersion().ToString(),
         };
 
+        AssetExportCommon.AddPackageInfo(result, asset);
+        AssetExportCommon.AddPayloads(result, asset);
+        AssetExportCommon.AddImports(result, resolver, options);
+
         var exports = new List<Dictionary<string, object?>>();
 
-        foreach (var export in asset.Exports)
+        if (asset.Exports != null)
         {
-            if (export is NormalExport normalExport)
+            foreach (var export in asset.Exports)
             {
-                var exportData = ExportSingleObject(normalExport, resolver, converter);
-                if (exportData != null)
-                    exports.Add(exportData);
-            }
-            else
-            {
-                // 非 NormalExport（如 RawExport）：输出 hash 兜底
-                var rawData = ExportRawObject(export, resolver);
-                if (rawData != null)
-                    exports.Add(rawData);
+                if (export == null) continue;
+                if (ShouldSkipExport(AssetExportCommon.SafeExportName(export))) continue;
+
+                try
+                {
+                    Dictionary<string, object?> entry;
+                    if (export is NormalExport normalExport)
+                        entry = ExportSingleObject(normalExport, resolver, converter, rawReader, options);
+                    else
+                        entry = AssetExportCommon.BuildFallbackEntry(export, resolver, rawReader, options, semanticDataCovered: false);
+
+                    exports.Add(entry);
+                }
+                catch (Exception ex)
+                {
+                    // 单个导出失败不得让整份导出失败
+                    exports.Add(AssetExportCommon.BuildErrorEntry(export, resolver, rawReader, options, ex));
+                }
             }
         }
 
         if (exports.Count > 0)
             result["Exports"] = exports;
 
-        // Import Table：导出外部依赖列表
-        var imports = resolver.GetAllImportPaths();
-        if (imports.Count > 0)
-            result["Imports"] = imports;
-
         return result;
     }
 
-    protected Dictionary<string, object?>? ExportSingleObject(
+    protected Dictionary<string, object?> ExportSingleObject(
         NormalExport export,
         ReferenceResolver resolver,
-        PropertyConverter converter)
+        PropertyConverter converter,
+        RawByteReader rawReader,
+        ExportOptions options)
     {
-        var name = export.ObjectName.ToString();
-
-        // 跳过编辑器专用的元数据对象
-        if (ShouldSkipExport(name))
-            return null;
-
-        var className = resolver.GetExportClassName(export.ClassIndex);
+        var name = AssetExportCommon.SafeExportName(export);
+        var className = AssetExportCommon.SafeClassName(export, resolver);
         var data = new Dictionary<string, object?>
         {
             ["Name"] = name,
             ["Class"] = className,
         };
 
+        var semanticDataCovered = false;
+
         if (export.Data != null && export.Data.Count > 0)
         {
             var properties = converter.ConvertProperties(export.Data);
             if (properties.Count > 0)
+            {
                 data["Properties"] = properties;
+                semanticDataCovered = true;
+            }
         }
 
-        // DataTable 的行数据存储在 Table 属性中，需要额外导出
+        // DataTable 的行数据存储在 Table 属性中，需要额外导出（契约 A：Rows 按键排序）
         if (export is DataTableExport dataTableExport && dataTableExport.Table?.Data != null)
         {
             var rows = new Dictionary<string, object?>();
             foreach (var row in dataTableExport.Table.Data)
             {
-                var rowName = row.Name.ToString();
-                var rowData = converter.ConvertProperties(row.Value);
-                rows[rowName] = rowData;
+                var rowName = SafeRowName(row.Name);
+                if (rows.ContainsKey(rowName))
+                {
+                    var unique = rowName;
+                    var counter = 1;
+                    while (rows.ContainsKey(unique))
+                        unique = rowName + "#" + (counter++).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    rowName = unique;
+                }
+                try
+                {
+                    rows[rowName] = converter.ConvertProperties(row.Value);
+                }
+                catch (Exception ex)
+                {
+                    rows[rowName] = new Dictionary<string, object?>
+                    {
+                        ["Error"] = "convert-failed: " + ex.GetType().Name,
+                    };
+                }
             }
+
             if (rows.Count > 0)
-                data["Rows"] = rows;
+            {
+                data["Rows"] = options.StableOrdering
+                    ? new SortedDictionary<string, object?>(rows, StringComparer.Ordinal)
+                    : rows;
+                semanticDataCovered = true;
+            }
         }
 
+        AssetExportCommon.AddExportHashes(data, export, rawReader, semanticDataCovered, options);
         return data;
     }
 
@@ -100,47 +133,16 @@ public class GenericExporter : IAssetExporter
         return false;
     }
 
-    private Dictionary<string, object?>? ExportRawObject(Export export, ReferenceResolver resolver)
+    private static string SafeRowName(object? name)
     {
-        var name = export.ObjectName.ToString();
-        if (ShouldSkipExport(name))
-            return null;
-
-        var className = resolver.GetExportClassName(export.ClassIndex);
-        var data = new Dictionary<string, object?>
+        try
         {
-            ["Name"] = name,
-            ["Class"] = className,
-        };
-
-        // 对 Extras 字段计算 hash
-        if (export.Extras != null && export.Extras.Length > 0)
-        {
-            var hash = MD5.HashData(export.Extras);
-            data["DataHash"] = $"md5[{Convert.ToHexString(hash).ToLower()}]";
+            var value = name?.ToString();
+            return string.IsNullOrEmpty(value) ? "None" : value;
         }
-
-        return data;
-    }
-
-    private string GetAssetPath(UAsset asset)
-    {
-        // UE5 中 FolderName 字段存储的是包的完整路径
-        var folderName = asset.FolderName?.ToString();
-        if (!string.IsNullOrEmpty(folderName) && folderName != "None" && folderName.StartsWith("/"))
-            return folderName;
-
-        // 回退：从文件路径推断
-        return Path.GetFileNameWithoutExtension(asset.FilePath) ?? "Unknown";
-    }
-
-    private string GetAssetClass(UAsset asset, ReferenceResolver resolver)
-    {
-        if (asset.Exports.Count > 0)
+        catch
         {
-            var mainExport = asset.Exports[0];
-            return resolver.GetExportClassName(mainExport.ClassIndex);
+            return "None";
         }
-        return "Unknown";
     }
 }
