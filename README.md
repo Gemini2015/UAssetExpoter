@@ -327,7 +327,9 @@ publish.bat
 ```
 
 `publish.bat` 会执行自包含 Release 编译，并把**产物、README、`注册TortoiseDiff.bat`（双击注册脚本）**
-一起打包为 `publish/UAssetExporter.zip`；以后每次发布都会自动包含该注册脚本。
+一起打包为 `publish/UAssetExporter-v<版本号>.zip`；版本号取自 `UAssetExporter.csproj` 的 `<Version>`
+（当前为 `1.0.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
+以后每次发布都会自动包含该注册脚本。
 
 测试语料在 `tests/fixtures/`（UE 模板演示资产，来源见 `tests/README.md`）；全量冒烟脚本见
 `tests/smoke/smoke-export.ps1`。
