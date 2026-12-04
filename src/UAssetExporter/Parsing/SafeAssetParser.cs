@@ -47,8 +47,10 @@ internal static class SafeAssetParser
         var warnings = new List<AssetLoadWarning>();
 
         // ---------- 阶段 1：包级解析（与旧全量解析相同的 header/名称表/导入导出表读取，只是不解析导出体） ----------
+        // 用 SearchableNamesTolerantAsset 加载：UAssetAPI 1.1.0 读 SearchableNamesMap 时对 FPackageIndex 用默认比较器会抛
+        // "At least one object must implement IComparable."（详见该类注释），这里做容错而不是让整包失败。
         var phase1Stopwatch = Stopwatch.StartNew();
-        var asset = new UAsset(assetPath, engineVersion, null, Phase1Flags);
+        var asset = SearchableNamesTolerantAsset.Load(assetPath, engineVersion, Phase1Flags);
         phase1Stopwatch.Stop();
 
         var exports = asset.Exports ?? new List<Export>();

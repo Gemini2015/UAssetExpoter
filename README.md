@@ -29,6 +29,9 @@
   fail-closed 回退为原始字节 hash，不再拖爆进程）。
 - **兜底覆盖**：对 UAssetAPI 无法语义解码的二进制载荷输出稳定 hash（`RawDataHash` / `RawSerialHash` /
   `Payloads.*` / `ExtrasHash`），保证网格、纹理、音频等大块数据的变化不会被静默丢失。
+- **InstancedStruct 语义解码**：UAssetAPI 1.1.0 对 `FInstancedStruct` 没有自定义序列化支持，只会给出整段字节
+  （`RawStructPropertyData`）。工具按「结构体引用 + payload 长度 + tagged property 列表」把它解成
+  `Struct` / `Properties` 语义节点，内部改动可见，且名字表 / 导入表索引漂移不再产生伪差异；布局不符时回退字节级 hash。
 - **Tortoise 集成**：一条 `setup` 命令注册为 `.uasset` / `.umap` 的 diff viewer；Tortoise 里 Diff 打开的
   单文件报告默认即结构化双栏 + 精简的完整 diff（并可切平铺两栏/完整模式）。
 - **健壮性**：解析看门狗 + 两阶段安全解析（内存预算 / 单导出容错）防止异常资产拖垮机器；临时文件并发安全；确定性输出。
@@ -51,6 +54,7 @@
 | 包级载荷 | `Payloads.BulkData` / `Payloads.Trailer` / `Payloads.AdditionalFiles`（hash + 大小） |
 | 包元信息 | `Package`（引擎版本、ObjectVersion、PackageFlags、Import/Export 数量） |
 | 引用 | 硬引用 `TObjectPtr[...]`、软引用 `TSoftObjectPtr[...]`、Delegate/Weak/Class/Interface 等 |
+| InstancedStruct（`FInstancedStruct`） | 原始字节解码为 `Struct`（内部结构体路径）+ `Properties`（tagged property 列表）；布局不符时回退字节级 hash |
 | 大字节数组 / 未知二进制属性 | 确定性 hash + 大小（不再是无信息占位） |
 
 ### diff 能力
@@ -310,9 +314,9 @@ UAssetExporter diff --base=ABP_old.uasset --mine=ABP_new.uasset --format=html --
 # Debug 编译
 dotnet build src/UAssetExporter/UAssetExporter.csproj
 
-# 运行测试（xUnit，188 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
+# 运行测试（xUnit，195 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
 # 蓝图图提取/图 diff/HTML 报告、ABP 动画状态机、CR 安全解析等价性、精简/完整模式、
-# 结构化双栏/快照 presentation/平铺两栏兼容等）
+# 结构化双栏/快照 presentation/平铺两栏兼容、SearchableNamesMap 容错、InstancedStruct 解码等）
 dotnet test tests/UAssetExporter.Tests/UAssetExporter.Tests.csproj
 
 # 前端结构化双栏纯函数单测（path 解析/树构建/快照解码/友好值）
@@ -330,6 +334,12 @@ publish.bat
 
 ## 已知限制
 
+- **UAssetAPI 1.1.0 SearchableNamesMap 缺陷**：包内 SearchableNamesMap 段含 2 个及以上 collection 时（资产用到
+  GameplayTag / GameplayAttribute 就会写入该段），UAssetAPI 读到这里会抛
+  `At least one object must implement IComparable.`（`SortedDictionary<FPackageIndex, …>` 默认比较器，而
+  `FPackageIndex` 未实现 `IComparable`），整包加载失败。工具用 `Parsing/SearchableNamesTolerantAsset`
+  捕获该异常后自读该段并补完尾部两节（不落临时文件、不改原资产）；该段本身不导出（内容由属性派生）。
+  上游修复后该容错可移除。
 - **ControlRig / UAssetAPI 自定义序列化类**：`RigVMLink` / `RigHierarchy` / `RigVM` 三类导出 UAssetAPI 1.1.0
   无法语义解析，工具按原始字节保留（`RawSerialHash` / `RawDataHash`）；这些导出内部的差异只能到字节级，
   其余导出（RigVM 节点属性、ControlRig 变量、图数据等）仍为语义 diff。可用 `UASSET_EXPORTER_RAW_ONLY_CLASSES`
@@ -378,6 +388,7 @@ src/UAssetExporter/
 ├── Converters/                # PropertyData → 可序列化对象、引用解析、确定性格式化
 ├── Diff/                      # 对象树 diff 引擎、路径、忽略规则、格式化器、解析看门狗、精简/完整分类
 ├── Parsing/                   # 统一加载入口 + 两阶段安全解析（逐导出一致性顺序、内存预算、fail-closed）
+│                              #   + SearchableNamesTolerantAsset（UAssetAPI SearchableNamesMap 缺陷容错）
 ├── Presentation/              # S1 结构化快照（被改动对象完整子树 → gzip+base64，供「展开完整对象」）
 ├── BlueprintGraph/            # 蓝图/动画图数据静态解码（Extras/pin/连线）、图语义 diff、HTML 报告渲染
 ├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入；预算 ≤170KB）

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -25,6 +26,15 @@ public class PropertyConverter
     private const int MaxGraphDepth = 8;
     private const int MaxRenderedCollectionItems = 512;
     private const int MaxInlineCompactCollectionItems = 16;
+
+    /// <summary>FInstancedStruct 的 StructType 名（UAssetAPI 1.1.0 无自定义序列化支持，只会给出 RawStructPropertyData）。</summary>
+    private const string InstancedStructTypeName = "InstancedStruct";
+
+    /// <summary>FInstancedStruct 原始字节头：FPackageIndex（内部 UScriptStruct 引用）+ int32（后续字节数）。</summary>
+    private const int InstancedStructHeaderBytes = 8;
+
+    /// <summary>解码 InstancedStruct 时的属性数上限（防御异常数据导致的无界循环）。</summary>
+    private const int MaxDecodedStructProperties = 4096;
 
     private static readonly ConcurrentDictionary<Type, PropertyInfo?> ValuePropertyCache = new();
     private static readonly ConcurrentDictionary<Type, bool> MaterialInputTypeCache = new();
@@ -204,12 +214,7 @@ public class PropertyConverter
             return point.Select(v => (object?)v).ToList();
         }
 
-        if (prop is RawStructPropertyData rawStructProp)
-        {
-            var data = rawStructProp.Value;
-            var summary = data == null ? StableFormat.BinarySummary(Array.Empty<byte>()) : StableFormat.BinarySummary(data);
-            return $"raw-struct[StructType={rawStructProp.StructType?.ToString() ?? "None"}; Data={summary}]";
-        }
+        if (prop is RawStructPropertyData rawStructProp) return ConvertRawStruct(rawStructProp);
 
         if (prop is UnknownPropertyData unknownProp)
         {
@@ -324,6 +329,96 @@ public class PropertyConverter
     {
         if (string.IsNullOrEmpty(structType)) return false;
         return CompactStructTypes.Contains(structType, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// UAssetAPI 无法语义解码的结构体（<see cref="RawStructPropertyData"/>）：优先尝试解码 FInstancedStruct，
+    /// 其余一律回退为「结构体类型 + 字节级 hash」。
+    /// </summary>
+    private object? ConvertRawStruct(RawStructPropertyData rawStructProp)
+    {
+        if (TryDecodeInstancedStruct(rawStructProp, out var decoded))
+            return decoded;
+
+        var data = rawStructProp.Value;
+        var summary = data == null ? StableFormat.BinarySummary(Array.Empty<byte>()) : StableFormat.BinarySummary(data);
+        return $"raw-struct[StructType={rawStructProp.StructType?.ToString() ?? "None"}; Data={summary}]";
+    }
+
+    /// <summary>
+    /// 解码 FInstancedStruct 的原始字节：FPackageIndex（内部 UScriptStruct 引用）+ int32（后续字节数）+ tagged property 列表。
+    /// <para>
+    /// 解码成功后输出 <c>{ Struct, Properties }</c>：内部 FName / 引用都经解析器还原成字符串，
+    /// 因此名字表 / 导入表索引漂移不再表现为差异（否则整段只能以 md5 形式出现，任何重编号都是伪差异，
+    /// 而真实改动也看不出来）。
+    /// </para>
+    /// <para>
+    /// 布局不符、属性列表没有以 None 正常收尾、未版本化属性或数据损坏时返回 false，由调用方回退字节级 hash。
+    /// </para>
+    /// </summary>
+    private bool TryDecodeInstancedStruct(RawStructPropertyData rawStructProp, out object? decoded)
+    {
+        decoded = null;
+
+        var structType = rawStructProp.StructType?.ToString();
+        if (!string.Equals(structType, InstancedStructTypeName, StringComparison.Ordinal))
+            return false;
+
+        var data = rawStructProp.Value;
+        if (data == null || data.Length < InstancedStructHeaderBytes)
+            return false;
+
+        int payloadSize = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(4, 4));
+        if (payloadSize < 0 || payloadSize != data.Length - InstancedStructHeaderBytes)
+            return false;
+
+        var properties = new List<PropertyData>();
+        if (payloadSize > 0)
+        {
+            try
+            {
+                using var stream = new MemoryStream(data, InstancedStructHeaderBytes, payloadSize, writable: false);
+                var reader = new AssetBinaryReader(stream, _asset);
+                while (properties.Count < MaxDecodedStructProperties)
+                {
+                    var property = MainSerializer.Read(reader, null, null, null, null, true);
+                    if (property == null) break;
+                    properties.Add(property);
+                }
+
+                // 属性列表必须以 None 收尾且正好读完 payload，否则说明布局假设不成立（宁可回退 hash 也不输出错位内容）。
+                if (properties.Count == 0
+                    || properties.Count >= MaxDecodedStructProperties
+                    || stream.Position != stream.Length)
+                {
+                    return false;
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        decoded = new Dictionary<string, object?>
+        {
+            ["Struct"] = ResolveStructReference(BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(0, 4))),
+            ["Properties"] = ConvertProperties(properties),
+        };
+        return true;
+    }
+
+    /// <summary>解析 InstancedStruct 的内部结构体引用；索引越界等异常数据输出稳定占位而不是让整段解码失败。</summary>
+    private string ResolveStructReference(int rawIndex)
+    {
+        try
+        {
+            return _resolver.ResolvePath(FPackageIndex.FromRawIndex(rawIndex));
+        }
+        catch (Exception)
+        {
+            return $"<unresolved_index:{rawIndex.ToString(CultureInfo.InvariantCulture)}>";
+        }
     }
 
     private string ConvertCompactStruct(IList<PropertyData> value)
