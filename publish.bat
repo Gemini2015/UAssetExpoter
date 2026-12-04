@@ -15,8 +15,8 @@ if errorlevel 1 (
 
 if not exist %PUBLISH_DIR% mkdir %PUBLISH_DIR%
 
-echo [2/2] Packing zip...
-powershell -NoProfile -Command "Compress-Archive -Path '%OUTPUT%\*','README.md' -DestinationPath '%PUBLISH_DIR%\%ZIP_NAME%' -Force"
+echo [2/2] Packing zip (exe + README + registration bat)...
+powershell -NoProfile -Command "$bat = Get-ChildItem -LiteralPath . -Filter '*TortoiseDiff.bat' | Select-Object -First 1; if ($null -eq $bat) { Write-Error 'registration bat (*TortoiseDiff.bat) not found in repo root'; exit 1 }; try { Compress-Archive -Path '%OUTPUT%\*','README.md',$bat.FullName -DestinationPath '%PUBLISH_DIR%\%ZIP_NAME%' -Force } catch { Write-Error $_; exit 1 }"
 if errorlevel 1 (
     echo Pack failed.
     exit /b 1

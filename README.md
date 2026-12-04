@@ -137,6 +137,9 @@ GetShoulderR 等）与 Links 变化均可读，diff 约 1.2s / 峰值 62MB：
 （概览 / 语义 diff / 节点列表 / Node Graph 四个视图）。升级到本版本后请**重新运行一次 `UAssetExporter setup`**
 以迁移旧的 diff 命令；报告写入 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html`（同一资产对重复 diff 覆盖同一文件）。
 
+> 发布包根目录另附 **`注册TortoiseDiff.bat`**：双击即执行 `UAssetExporter.exe setup`（与手动命令等价），
+> 适合首次使用，或在移动/重新解压发布目录后重新注册（注册命令会指向 bat 同目录的 exe）。
+
 > 仍可通过 `diff --gui` 使用旧的外部 diff 工具模式（导出 YAML 后调用 TortoiseGUI/VS Code）。
 
 ## 命令行用法
@@ -319,7 +322,8 @@ cd tools/graph-viewer; node --test tools/graph-viewer/test
 publish.bat
 ```
 
-`publish.bat` 会执行自包含 Release 编译，并将产物和 README 打包为 `publish/UAssetExporter.zip`。
+`publish.bat` 会执行自包含 Release 编译，并把**产物、README、`注册TortoiseDiff.bat`（双击注册脚本）**
+一起打包为 `publish/UAssetExporter.zip`；以后每次发布都会自动包含该注册脚本。
 
 测试语料在 `tests/fixtures/`（UE 模板演示资产，来源见 `tests/README.md`）；全量冒烟脚本见
 `tests/smoke/smoke-export.ps1`。
