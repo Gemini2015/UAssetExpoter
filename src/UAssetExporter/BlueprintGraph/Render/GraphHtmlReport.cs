@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using UAssetExporter.Diff;
+using UAssetExporter.Presentation;
 
 namespace UAssetExporter.BlueprintGraph.Render;
 
@@ -29,6 +30,12 @@ public sealed class GraphHtmlReportInput
 
     /// <summary>YAML 对象层语义 diff（旧有 DiffEngine 结果），用于报告头部摘要与完整变更列表。</summary>
     public DiffReport? SemanticDiff { get; init; }
+
+    /// <summary>
+    /// S1 结构化快照 payload（<see cref="Presentation.SnapshotBundleBuilder.TryBuild"/> 的产物）。
+    /// 可空：null 时报告完全不出现 <c>presentation</c> 键，输出与旧版本一致（additive 契约）。
+    /// </summary>
+    public IReadOnlyDictionary<string, object?>? Presentation { get; init; }
 
     /// <summary>额外 warnings（如 CLI/提取阶段降级信息）。</summary>
     public IReadOnlyList<GraphWarning> ExtraWarnings { get; init; } = Array.Empty<GraphWarning>();
@@ -173,6 +180,11 @@ public static class GraphHtmlReport
                 ["message"] = w.Message,
             }).ToList(),
         };
+
+        // S1 结构化快照（additive）：仅 --format=html 报告由 Program 构建并传入；
+        // null 时完全不出现该键，旧报告/旧测试输出保持逐字节等价。
+        if (input.Presentation is not null)
+            payload["presentation"] = input.Presentation;
 
         return GraphJson.Serialize(payload);
     }
@@ -762,62 +774,12 @@ public static class GraphHtmlReport
     // 文本 / 值格式化工具
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// 展示值格式化：实现统一委托给 <see cref="ReportValueFormatter"/>（报告 semantic 载荷与
+    /// S1 快照 4 元组共用，保证 rawRef 交叉引用逐字符一致）。
+    /// </summary>
     private static string DisplayValue(object? value, int maxLength, out bool truncated)
-    {
-        truncated = false;
-        string text;
-        switch (value)
-        {
-            case null:
-                return "";
-            case string s:
-                text = s;
-                break;
-            case bool b:
-                text = b ? "true" : "false";
-                break;
-            case IFormattable formattable:
-                try
-                {
-                    text = formattable.ToString(null, CultureInfo.InvariantCulture) ?? "";
-                }
-                catch (FormatException)
-                {
-                    text = formattable.ToString() ?? "";
-                }
-
-                break;
-            default:
-                try
-                {
-                    text = JsonSerializer.Serialize(value, GraphJson.Options);
-                }
-                catch (NotSupportedException)
-                {
-                    text = value.ToString() ?? value.GetType().Name;
-                }
-
-                break;
-        }
-
-        text = EscapeLineBreaks(text);
-        if (maxLength > 0 && text.Length > maxLength)
-        {
-            truncated = true;
-            text = text[..(maxLength - 3)] + "...";
-        }
-
-        return text;
-    }
-
-    private static string EscapeLineBreaks(string text)
-    {
-        if (text.IndexOf('\r') < 0 && text.IndexOf('\n') < 0 && text.IndexOf('\t') < 0)
-            return text;
-        return text.Replace("\r", "\\r", StringComparison.Ordinal)
-            .Replace("\n", "\\n", StringComparison.Ordinal)
-            .Replace("\t", "\\t", StringComparison.Ordinal);
-    }
+        => ReportValueFormatter.Format(value, maxLength, out truncated);
 
     private static string BuildDocumentTitle(
         GraphHtmlReportInput input, GraphDocument baseDoc, GraphDocument mineDoc)

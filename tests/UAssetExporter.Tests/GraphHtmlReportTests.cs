@@ -17,8 +17,8 @@ public class GraphHtmlReportTests
     /// <summary>典型报告宽容上限（T12 目标 ≤550KB；xUnit 侧按 600KB 软断言，实际值写入测试输出/T13 报告）。</summary>
     private const double MaxReportBytes = 600 * 1024;
 
-    /// <summary>契约 §2.4 硬指标：Resources/GraphViewer 下 JS+CSS+模板总字节 ≤130KB。</summary>
-    private const long MaxResourceBundleBytes = 130_000;
+    /// <summary>契约 §2.4 硬指标：Resources/GraphViewer 下 JS+CSS+模板总字节 ≤170KB（用户确认：结构化双栏 + S1 快照前端使原 130KB 上限上调到 170KB）。</summary>
+    private const long MaxResourceBundleBytes = 170_000;
 
     private readonly ITestOutputHelper _output;
 
@@ -404,7 +404,7 @@ public class GraphHtmlReportTests
 
         _output.WriteLine($"Resources/GraphViewer 4 个资源总字节: {total}（上限 {MaxResourceBundleBytes}）");
         Assert.True(total <= MaxResourceBundleBytes,
-            $"Resources/GraphViewer 下 app.js+diff.js+styles.css+report-template.html 总计应 ≤130000B，实际 {total}B");
+            $"Resources/GraphViewer 下 app.js+diff.js+styles.css+report-template.html 总计应 ≤170000B（结构化双栏 + S1 快照前端），实际 {total}B");
 
         // 压缩后资源仍应包含可运行前端脚本量级（防止资源被误清空但断言仍通过）。
         Assert.True(total > 50_000, $"内嵌资源总字节明显偏小（压缩后仍应有前端脚本），实际 {total}B");

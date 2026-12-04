@@ -4,7 +4,8 @@
   "type": "module",
   "description": "UAssetExporter 蓝图 graph diff HTML 报告的可读源码与压缩脚本（生成 Resources/GraphViewer 内嵌资源）",
   "scripts": {
-    "minify": "node minify.mjs"
+    "minify": "node minify.mjs",
+    "test": "node --test"
   },
   "devDependencies": {
     "csso": "5.0.5",

@@ -45,16 +45,26 @@
 
     <section id="viewSemantic" class="view hidden" data-view="semantic" role="tabpanel">
       <div class="toolbar">
-        <input id="semSearch" class="search" type="search" placeholder="搜索 path / 值（/）" autocomplete="off" aria-label="搜索语义差异">
+        <input id="semSearch" class="search" type="search" placeholder="搜索 path / 值 / 字段（/）" autocomplete="off" aria-label="搜索语义差异">
+        <div class="seg sem-view-seg" id="semViewToggle" role="group" aria-label="语义 diff 视图（结构化双栏 / 平铺两栏）">
+          <button class="seg-btn active" type="button" data-sem-view="struct" aria-pressed="true" title="结构化双栏：两侧同一结构树逐行对齐（默认）">结构化双栏</button>
+          <button class="seg-btn" type="button" data-sem-view="flat" aria-pressed="false" title="平铺两栏：按 path 逐行对照（保留的原有视图）">平铺两栏</button>
+        </div>
         <div class="chips" id="semChips" role="group" aria-label="语义差异分类"></div>
+        <label class="check"><input type="checkbox" id="semOnlyChanged" checked> 只看变更</label>
         <label class="check"><input type="checkbox" id="hideBinary"> 仅非二进制</label>
         <span class="toolbar-note" id="semNote"></span>
-        <span class="sr-only">语义差异左右两栏对照：左为基准（base），右为对比（mine）；行按对象/段落对齐分组，新增仅右栏、删除仅左栏、变更两栏同步展示并高亮值内差异；两栏同步滚动。支持关键字搜索、类别过滤、复制路径与可折叠分组，顶部可切换精简 / 完整模式。</span>
+        <span class="sr-only">语义差异左右两栏对照：左为基准（base），右为对比（mine）；默认结构化双栏 —— 同一结构树左右逐行对齐，新增仅右栏、删除仅左栏、变更两栏同步展示并高亮值内差异；可切换回平铺两栏（path 逐行对照）。两栏同步滚动。支持关键字搜索、类别过滤、复制路径与可折叠分组，顶部可切换精简 / 完整模式。</span>
       </div>
       <div class="mode-note" id="semModeNote" role="status"></div>
-      <div class="dl-shell">
+      <div class="sem-views">
         <div class="dl-thead" id="semDlHead"></div>
-        <div id="semList" class="sem-list"></div>
+        <div id="semStructWrap" class="struct-wrap">
+          <div id="semStructList" class="struct-list" role="tree" aria-label="结构化双栏差异树"></div>
+        </div>
+        <div class="dl-shell" id="semFlatWrap">
+          <div id="semList" class="sem-list"></div>
+        </div>
       </div>
     </section>
 

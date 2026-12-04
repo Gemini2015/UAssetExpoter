@@ -24,9 +24,11 @@
     unchanged: '#8b949e'
   };
   var SEM_CHUNK = 200;
+  var STRUCT_SNAP_ROW_CAP = 480;
   var MODE_KEY = 'uasset.diffMode';
   var MODE_LABELS = { concise: '精简模式', full: '完整模式' };
   var SEM_KINDS = ['all', 'changed', 'added', 'removed', 'binary', 'ignored'];
+  var SEM_VIEW_LABELS = { struct: '结构化双栏', flat: '平铺两栏' };
 
   /* ================================================================== */
   /* 基础工具                                                            */
@@ -162,7 +164,21 @@
     tab: 'overview',
     infoOpen: false,
     diffMode: 'concise',
+    semView: 'struct',
     semanticView: { kind: 'all', query: '', collapsed: {}, focusPath: null, hideBinary: false },
+    struct: {
+      onlyChanged: true,
+      expandedEntities: {},
+      openFolds: {},
+      collapsedNodes: {},
+      snapshotOpen: {},
+      snapshotViews: {},
+      snapshots: { status: 'idle', promise: null, entities: null, index: null, error: '' },
+      pendingEntity: null,
+      modelCache: null,
+      rowSeq: 0,
+      lastRows: []
+    },
     l2: { graph: 'all', filter: 'all', hideUnchanged: true, query: '', collapsed: {}, selection: null },
     l3: {
       graph: 0, mode: 'side', onlyChanged: false, query: '',
@@ -186,6 +202,7 @@
     ['statChips', 'infoBtn', 'infoPanel', 'assetBar',
       'overviewSemantic', 'overviewGraph',
       'diffModeToggle', 'semInput', 'semSearch', 'semChips', 'semNote', 'semModeNote', 'semDlHead', 'semList', 'hideBinary',
+      'semViewToggle', 'semOnlyChanged', 'semStructWrap', 'semStructList', 'semFlatWrap',
       'graphSelect2', 'filter2', 'hideUnchanged2', 'search2', 'blindspot2', 'listHead', 'listScroll', 'detail2',
       'graphSelect3', 'modeToggle', 'onlyChanged3', 'prevChange', 'nextChange', 'changeIdx',
       'focusChanges', 'fitView', 'zoomOut', 'zoomIn', 'zoomLabel', 'search3', 'graphNote', 'toggleDetail3',
@@ -235,17 +252,34 @@
       populateGraphSelects();
       bindEvents();
       updateDiffModeUi();
+      updateSemViewUi();
       renderStatChips();
       updateFooter();
-      switchTab(deepTab || 'overview');
+      switchTab(deepTab || defaultTab());
+      // S1：快照在后台解压（特性检测失败则降级为纯 S0；展开按钮仍可用，按需提示）。
+      if (hasSnapshotPayload()) {
+        setTimeout(function () {
+          ensureSnapshots().then(function () {
+            if (state.tab === 'semantic' && state.semView === 'struct') renderSemantic();
+          });
+        }, 0);
+      }
     } catch (err) {
       showBootError('报告初始化失败', err && err.stack ? err.stack : String(err));
     }
   }
 
+  /** 默认落地：语义 tab（结构化双栏）；语义无未忽略差异时回退概览。 */
+  function defaultTab() {
+    if (!state.semantic) return 'overview';
+    var data = semanticRowsForMode();
+    return data.rows.length ? 'semantic' : 'overview';
+  }
+
   /**
    * 深链接（便于截图/自动化验证）：#semantic:binary、#level2、#level3:2、#overview。
-   * 只影响初始 tab / 过滤，不改变默认交互。
+   * 只影响初始 tab / 过滤 / 视图，不改变默认交互。
+   * 语义页新增：#semantic:struct、#semantic:flat、#semantic:struct:entity:<urlencoded entityKey>。
    */
   function applyDeepLink() {
     var hash = str(window.location.hash || '').replace(/^#/, '');
@@ -255,14 +289,25 @@
     if (TABS.indexOf(tab) < 0) return null;
     var arg = parts[1] || '';
     if (tab === 'semantic') {
-      // 支持 #semantic[:kind][:concise|full][:query]，如 #semantic:changed:full、#semantic:binary、
-      // #semantic:all:pending。kind / 模式可出现在任意位置，其余部分拼回搜索词。
+      // 支持 #semantic[:kind][:concise|full][:struct|flat][:entity:<key>][:query]。
       var rest = [];
+      var entityKey = null;
       for (var pi = 1; pi < parts.length; pi++) {
         var part = parts[pi];
         if (part === 'concise' || part === 'full') { state.diffMode = part; continue; }
+        if (part === 'struct' || part === 'flat') { state.semView = part; continue; }
+        if (part === 'entity' && pi + 1 < parts.length) {
+          entityKey = rest.length ? null : decodeHashPart(parts.slice(pi + 1).join(':'));
+          pi = parts.length;
+          continue;
+        }
         if (!rest.length && SEM_KINDS.indexOf(part) >= 0) { state.semanticView.kind = part; continue; }
         rest.push(part);
+      }
+      if (entityKey) {
+        state.semView = 'struct';
+        state.struct.pendingEntity = entityKey;
+        state.struct.expandedEntities[entityKey] = true;
       }
       if (rest.length) {
         var rawQuery = rest.join(':');
@@ -275,6 +320,11 @@
       state.l3.graph = Number(arg);
     }
     return tab;
+  }
+
+  function decodeHashPart(text) {
+    var raw = str(text);
+    try { return decodeURIComponent(raw); } catch (err) { return raw; }
   }
   function reportLabel() {
     var b = state.report.base && (state.report.base.fileName || (state.report.base.document || {}).fileName);
@@ -1010,7 +1060,20 @@
       return;
     }
     var hiddenTotal = sem.hidden ? num(sem.hidden.total) : 0;
-    if (full) {
+    if (state.semView === 'struct') {
+      var model = ensureStructModel();
+      var foldCount = 0;
+      model.sections.forEach(function (bucket) {
+        bucket.items.forEach(function (item) { if (item.type === 'fold') foldCount++; });
+      });
+      box.appendChild(el('span', null, '结构化双栏：左右同构树逐行对齐' +
+        (foldCount ? ' · 派生/内部折叠 ' + foldCount + ' 组' : '') +
+        (model.derivedFolds.length ? ' + 派生分类折叠 ' + model.derivedFolds.length + ' 组' : '') +
+        ' · 默认「只看变更」' + (state.struct.onlyChanged ? '' : '（已关闭：展开完整对象时显示未变上下文）')));
+      if (hiddenTotal) box.appendChild(el('span', 'hidden-breakdown', '（' + hiddenBreakdownText(sem) + '）'));
+      var snapText = snapshotStatusText();
+      if (snapText) box.appendChild(el('span', 'hidden-breakdown', '· ' + snapText));
+    } else if (full) {
       box.appendChild(el('span', null, '展示全量语义差异' +
         (hiddenTotal ? '（其中 ' + hiddenTotal + ' 条为 UE 序列化机制噪声，已用 noise 标记）' : '')));
     } else {
@@ -1026,26 +1089,34 @@
     }
   }
 
+  /** 语义 diff 入口：结构化双栏（默认）/ 平铺两栏（保留的高级视图）共用工具栏、表头与模式说明。 */
   function renderSemantic() {
     var view = state.semanticView;
-    var box = els.semList;
-    var sem = state.semantic;
-    if (!box) return;
-    clear(box);
     if (els.semSearch) els.semSearch.value = view.query || '';
     if (els.hideBinary) els.hideBinary.checked = !!view.hideBinary;
     updateDiffModeUi();
+    updateSemViewUi();
     renderSemanticHeader();
     renderSemanticModeNote();
-    var counts = activeSemanticCounts();
-    renderSemChips(counts);
-
-    if (!sem) {
-      if (els.semNote) els.semNote.textContent = '';
+    renderSemChips(activeSemanticCounts());
+    if (!state.semantic) {
+      var box = state.semView === 'flat' ? els.semList : els.semStructList;
+      clear(box);
       box.appendChild(buildEmptyState('无语义 diff 数据', '本次报告未提供 YAML 对象层语义 diff（仅图 diff 模式）。'));
+      if (els.semNote) els.semNote.textContent = '';
       return;
     }
+    if (state.semView === 'flat') renderFlatSemantic();
+    else renderStructuredSemantic();
+  }
 
+  /** 平铺两栏（v4 既有视图，完整保留） */
+  function renderFlatSemantic() {
+    var view = state.semanticView;
+    var box = els.semList;
+    var sem = state.semantic;
+    if (!box || !sem) return;
+    clear(box);
     var data = semanticRowsForMode();
     var query = norm(view.query);
     var full = state.diffMode === 'full';
@@ -1128,14 +1199,14 @@
           filtered
             ? '当前搜索 / 分类 /「仅非二进制」过滤下没有条目，试试清空筛选。'
             : '当前模式（' + MODE_LABELS[state.diffMode] + '）下没有未忽略的语义差异' +
-              (counts.ignored ? '（' + counts.ignored + ' 条被忽略规则消除，可查看「忽略」分类）' : '') + '。'));
+              (activeSemanticCounts().ignored ? '（' + activeSemanticCounts().ignored + ' 条被忽略规则消除，可查看「忽略」分类）' : '') + '。'));
       }
     } else {
       box.appendChild(container);
     }
     if (els.semNote) {
       els.semNote.textContent = (query ? '搜索 "' + view.query + '" · ' : '') +
-        MODE_LABELS[state.diffMode] + ' · 可见 ' + matchedTotal + ' 条 · 左 base / 右 mine 行对齐';
+        MODE_LABELS[state.diffMode] + ' · 可见 ' + matchedTotal + ' 条 · 左 base / 右 mine 行对齐（平铺两栏）';
     }
 
     if (view.focusPath) {
@@ -1160,6 +1231,511 @@
     wrap.appendChild(el('b', 'big', title));
     if (detail) wrap.appendChild(el('span', null, detail));
     return wrap;
+  }
+
+  /* ================================================================== */
+  /* 语义 diff：结构化双栏（默认视图；S0 客户端结构树 + S1 快照展开）       */
+  /* ================================================================== */
+
+  var UAStruct = window.UAStruct;
+
+  function hasSnapshotPayload() {
+    var pres = state.report && state.report.presentation;
+    return !!(pres && pres.snapshots && pres.snapshots.data);
+  }
+
+  /** 结构化双栏 / 平铺两栏的高亮与可用态 */
+  function updateSemViewUi() {
+    if (els.semViewToggle) {
+      Array.prototype.forEach.call(els.semViewToggle.querySelectorAll('[data-sem-view]'), function (btn) {
+        var active = btn.getAttribute('data-sem-view') === state.semView;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+    if (els.semStructWrap) els.semStructWrap.classList.toggle('hidden', state.semView !== 'struct');
+    if (els.semFlatWrap) els.semFlatWrap.classList.toggle('hidden', state.semView !== 'flat');
+    if (els.semOnlyChanged) {
+      els.semOnlyChanged.checked = !!state.struct.onlyChanged;
+      els.semOnlyChanged.disabled = state.semView !== 'struct';
+      if (els.semOnlyChanged.parentNode) {
+        els.semOnlyChanged.parentNode.title = state.semView === 'struct'
+          ? '开启：结构化树只显示变更 + 祖先；关闭：实体「展开完整对象」时显示未变灰色上下文'
+          : '平铺两栏仅显示变更行；该开关只在结构化双栏生效';
+      }
+    }
+  }
+
+  function setSemView(view) {
+    var next = view === 'flat' ? 'flat' : 'struct';
+    if (next === state.semView) return;
+    state.semView = next;
+    if (state.tab === 'semantic') renderSemantic();
+    else updateSemViewUi();
+  }
+
+  /** 当前模式（精简 / 完整）的语义行 → 结构化模型（按模式与行数缓存） */
+  function ensureStructModel() {
+    var data = semanticRowsForMode();
+    var key = state.diffMode + '|' + data.rows.length + '|' + data.ignored.length;
+    var cache = state.struct.modelCache;
+    if (cache && cache.key === key) return cache.model;
+    var model = UAStruct.buildModel(data, {});
+    state.struct.modelCache = { key: key, model: model };
+    return model;
+  }
+
+  function findModelEntity(entityKey) {
+    var cache = state.struct.modelCache;
+    if (!cache) return null;
+    var model = cache.model;
+    var found = null;
+    function match(entity) {
+      if (found || !entity || entity.key !== entityKey) return;
+      var hasBase = false, hasMine = false;
+      entity.leaves.forEach(function (leaf) {
+        if (leaf.kind !== 'added') hasBase = true;
+        if (leaf.kind !== 'removed') hasMine = true;
+      });
+      found = { key: entity.key, internal: !!entity.internal, hasBase: hasBase, hasMine: hasMine };
+    }
+    model.entities.forEach(match);
+    model.sections.forEach(function (bucket) {
+      bucket.items.forEach(function (item) { if (item.type === 'fold') item.members.forEach(match); });
+    });
+    model.derivedFolds.forEach(function (fold) { fold.entities.forEach(match); });
+    if (model.ignoredFold) model.ignoredFold.members.forEach(match);
+    return found;
+  }
+
+  function snapshotStatusText() {
+    var st = state.struct.snapshots;
+    if (!hasSnapshotPayload()) return state.semantic ? '未嵌入完整对象快照，仅显示变更' : '';
+    if (st.status === 'idle') return '完整对象快照待解压';
+    if (st.status === 'loading') return '完整对象快照解压中…';
+    if (st.status === 'ready') return '完整对象快照可用（' + st.index.count + ' 个实体，点实体头「展开完整对象」）';
+    if (st.status === 'empty') return '未嵌入完整对象快照，仅显示变更';
+    return '完整对象快照不可用（' + st.error + '），已降级为仅显示变更';
+  }
+
+  /** S1：解压 presentation.snapshots（特性检测失败 → 纯 S0 降级） */
+  function ensureSnapshots() {
+    var st = state.struct.snapshots;
+    if (st.status === 'ready' || st.status === 'empty' || st.status === 'unsupported' || st.status === 'error') {
+      return Promise.resolve(st);
+    }
+    if (st.promise) return st.promise;
+    var pres = state.report && state.report.presentation;
+    var snap = pres && pres.snapshots;
+    if (!snap || !snap.data) { st.status = 'empty'; return Promise.resolve(st); }
+    st.status = 'loading';
+    st.promise = UAStruct.decodeSnapshots(snap).then(function (bundle) {
+      st.index = UAStruct.indexSnapshots(bundle);
+      st.entities = st.index.entities;
+      st.status = 'ready';
+      st.error = '';
+      return st;
+    }, function (err) {
+      st.status = 'error';
+      st.error = err && err.message ? err.message : String(err);
+      return st;
+    });
+    return st.promise;
+  }
+
+  function attachSnapshotPaths(rows) {
+    var changes = asArr(state.semantic && state.semantic.concise && state.semantic.concise.changes);
+    rows.forEach(function (row) {
+      if (row.rawRef === undefined || row.rawRef === null) return;
+      var change = changes[row.rawRef];
+      if (change) { row.path = str(change.path); row.rawPath = row.path; }
+    });
+  }
+
+  /** 已展开的完整对象：按当前「只看变更 / 搜索」重建快照行（数据已解压时同步完成） */
+  function syncSnapshotViews() {
+    var st = state.struct.snapshots;
+    var keys = Object.keys(state.struct.snapshotOpen);
+    if (!keys.length) return;
+    if (st.status === 'ready') {
+      keys.forEach(function (key) {
+        var entity = st.entities[key];
+        if (!entity) {
+          var info = findModelEntity(key);
+          state.struct.snapshotViews[key] = {
+            missing: info && info.internal
+              ? '派生 / 对象较大，未嵌入完整对象快照，仅显示变更'
+              : '对象较大 / 快照未嵌入，仅显示变更',
+            rows: [],
+            truncated: false
+          };
+          return;
+        }
+        var meta = findModelEntity(key);
+        var view = UAStruct.flattenSnapshot(entity, {
+          onlyChanged: !!state.struct.onlyChanged,
+          query: state.semanticView.query,
+          collapsedNodes: state.struct.collapsedNodes,
+          maxRows: STRUCT_SNAP_ROW_CAP,
+          entityKey: key,
+          hasBase: meta ? meta.hasBase : true,
+          hasMine: meta ? meta.hasMine : true
+        });
+        attachSnapshotPaths(view.rows);
+        state.struct.snapshotViews[key] = view;
+      });
+    } else if (st.status === 'empty' || st.status === 'unsupported' || st.status === 'error') {
+      keys.forEach(function (key) {
+        state.struct.snapshotViews[key] = { missing: snapshotStatusText(), rows: [], truncated: false };
+      });
+    }
+  }
+
+  function revealEntity(entityKey) {
+    var model = ensureStructModel();
+    state.struct.expandedEntities[entityKey] = true;
+    model.sections.forEach(function (bucket) {
+      bucket.items.forEach(function (item) {
+        if (item.type !== 'fold') return;
+        if (item.members.some(function (member) { return member.key === entityKey; })) state.struct.openFolds[item.id] = true;
+      });
+    });
+    model.derivedFolds.forEach(function (fold) {
+      if (fold.entities.some(function (entity) { return entity.key === entityKey; })) state.struct.openFolds[fold.id] = true;
+    });
+    if (model.ignoredFold && model.ignoredFold.members.some(function (entity) { return entity.key === entityKey; })) {
+      state.struct.openFolds[model.ignoredFold.id] = true;
+    }
+  }
+
+  function toggleEntitySnapshot(entityKey) {
+    if (state.struct.snapshotOpen[entityKey]) {
+      delete state.struct.snapshotOpen[entityKey];
+      delete state.struct.snapshotViews[entityKey];
+      if (state.tab === 'semantic') renderSemantic();
+      return;
+    }
+    state.struct.snapshotOpen[entityKey] = true;
+    if (state.tab === 'semantic' && state.semView === 'struct') renderStructuredSemantic();
+    ensureSnapshots().then(function () {
+      if (state.tab === 'semantic' && state.semView === 'struct') renderStructuredSemantic();
+    });
+  }
+
+  function structIcon(row, side) {
+    if (row.t === 'fold') return '◇';
+    if (row.t === 'section') return '';
+    if (row.t === 'note') return '·';
+    if (row.kind === 'added') return side === 'mine' ? '+' : '';
+    if (row.kind === 'removed') return side === 'base' ? '−' : '';
+    if (row.kind === 'changed') return '~';
+    return '';
+  }
+
+  function structValueNode(row, side, highlight) {
+    var data = row.leaf && row.leaf[side];
+    var span = el('span', 'st-val');
+    if (!data || !data.present) {
+      span.classList.add('empty');
+      span.textContent = '—';
+      return span;
+    }
+    if (highlight && highlight[side]) {
+      highlight[side].forEach(function (node) { span.appendChild(node); });
+    } else {
+      span.appendChild(document.createTextNode(data.text));
+    }
+    if (data.raw !== null && data.raw !== undefined) span.title = String(data.raw);
+    return span;
+  }
+
+  function appendHitText(host, text, query) {
+    var value = str(text);
+    if (!query) { host.appendChild(document.createTextNode(value)); return; }
+    var q = query.toLowerCase();
+    var lower = value.toLowerCase();
+    var pos = 0;
+    if (!q) { host.appendChild(document.createTextNode(value)); return; }
+    while (true) {
+      var found = lower.indexOf(q, pos);
+      if (found < 0) break;
+      if (found > pos) host.appendChild(document.createTextNode(value.slice(pos, found)));
+      host.appendChild(el('mark', 'st-hit', value.slice(found, found + q.length)));
+      pos = found + q.length;
+    }
+    if (pos < value.length) host.appendChild(document.createTextNode(value.slice(pos)));
+  }
+
+  function structSnapshotButton(row) {
+    var key = row.entityKey;
+    var st = state.struct.snapshots;
+    var open = !!state.struct.snapshotOpen[key];
+    var entity = st.entities && st.entities[key];
+    var label = open ? '收起完整对象' : (entity ? '展开完整对象（' + num(entity.n) + ' 节点）' : '展开完整对象');
+    var btn = el('button', 'ghost-btn st-snap-btn' + (open ? ' active' : ''), label);
+    btn.type = 'button';
+    var title = '用 S1 快照渲染两侧完整结构化内容：未变节点灰色上下文（受「只看变更」控制），变更叶子左右值 + 词级高亮';
+    if (!hasSnapshotPayload()) title = '本报告未嵌入完整对象快照（仅显示变更）';
+    else if (st.status === 'ready' && !entity) title = '对象较大或为派生对象，未嵌入快照：仅显示变更';
+    else if (st.status === 'unsupported' || st.status === 'error') title = snapshotStatusText();
+    else if (st.status === 'loading' || st.status === 'idle') title = '快照解压中…';
+    btn.title = title;
+    btn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      toggleEntitySnapshot(key);
+    });
+    return btn;
+  }
+
+  function structCopyButton(row) {
+    var path = row.path || row.rawPath;
+    if (!path) return null;
+    var btn = el('button', 'copy-btn', '⧉');
+    btn.type = 'button';
+    btn.title = '复制路径';
+    btn.setAttribute('aria-label', '复制路径');
+    btn.addEventListener('click', function (event) {
+      event.stopPropagation();
+      copyText(path, btn);
+    });
+    return btn;
+  }
+
+  function buildStructCell(row, side, highlight) {
+    var query = norm(state.semanticView.query);
+    var missing = row.sideMissing === side;
+    var cell = el('div', 'st-cell ' + side);
+    if (missing) cell.classList.add('empty');
+    var indent = el('span', 'st-indent');
+    indent.style.width = (Math.min(num(row.depth), 18) * 14) + 'px';
+    cell.appendChild(indent);
+    var caret;
+    if (row.expandable) {
+      caret = el('span', 'st-caret toggle', row.open ? '▾' : '▸');
+      caret.title = row.open ? '折叠' : '展开';
+      caret.addEventListener('click', function (event) { event.stopPropagation(); toggleStructRow(row); });
+    } else {
+      caret = el('span', 'st-caret leaf', ' ');
+    }
+    cell.appendChild(caret);
+    cell.appendChild(el('span', 'st-kind-marker', structIcon(row, side)));
+
+    var isLeafRow = row.t === 'leaf' || row.t === 'snap-leaf';
+    if (missing) {
+      cell.classList.add('empty');
+      if (isLeafRow) {
+        cell.appendChild(el('span', 'st-ph', '—'));
+        return cell;
+      }
+      var body = el('span', 'st-label');
+      appendHitText(body, row.label, query);
+      cell.appendChild(body);
+      cell.appendChild(el('span', 'st-hint', row.sideMissing === 'mine' ? '（已删除）' : '（base 不存在）'));
+      return cell;
+    }
+    // Added 仅右 / Removed 仅左：空侧细窄「—」占位（不重复显示 label/value）
+    if (isLeafRow && row.leaf && row.leaf[side] && !row.leaf[side].present) {
+      cell.classList.add('empty');
+      cell.appendChild(el('span', 'st-ph', '—'));
+      return cell;
+    }
+
+    var label = el('span', 'st-label');
+    if (!isLeafRow) label.classList.add('hdr');
+    appendHitText(label, row.label, query);
+    cell.appendChild(label);
+    if (row.hint) {
+      var hint = el('span', 'st-hint');
+      appendHitText(hint, row.hint, query);
+      cell.appendChild(hint);
+    }
+
+    if (isLeafRow) {
+      cell.appendChild(el('span', 'st-sep', ':'));
+      cell.appendChild(structValueNode(row, side, highlight));
+      // 类型 chip 只在「有值的一侧」显示一次
+      var typeSide = row.leaf && row.leaf.mine && row.leaf.mine.present ? 'mine' : (row.leaf && row.leaf.base && row.leaf.base.present ? 'base' : null);
+      var type = row.leaf && row.leaf[side] && row.leaf[side].type;
+      if (type && side === typeSide && UAStruct && UAStruct.TYPE_LABELS[type]) {
+        cell.appendChild(el('span', 'st-vkind', UAStruct.TYPE_LABELS[type]));
+      }
+      if (row.truncated) cell.appendChild(el('span', 'st-count', '已截断'));
+      var copyBtn = side === 'mine' || (row.leaf && !row.leaf.mine.present) ? structCopyButton(row) : null;
+      if (copyBtn) cell.appendChild(copyBtn);
+      if (row.t === 'snap-leaf' && row.rawRef !== undefined && row.rawRef !== null) {
+        var raw = el('button', 'st-raw', 'raw #' + row.rawRef);
+        raw.type = 'button';
+        raw.title = '定位 rawRef #' + row.rawRef + '（semantic.concise.changes 下标）';
+        raw.addEventListener('click', function (event) {
+          event.stopPropagation();
+          locateRawRef(row.rawRef);
+        });
+        cell.appendChild(raw);
+      }
+      return cell;
+    }
+
+    var actions = el('span', 'st-actions');
+    if (row.rawCount !== undefined) actions.appendChild(el('span', 'st-count', '原始行 ' + row.rawCount));
+    if (row.counts) actions.appendChild(el('span', 'st-count', UAStruct.renderHelpers.countStr(row.counts)));
+    if (row.changedEntities) actions.appendChild(el('span', 'st-count', row.changedEntities + ' 个含变更'));
+    if (row.t === 'node' || row.t === 'snap-node') {
+      if (!row.counts && row.childCount) actions.appendChild(el('span', 'st-count', row.childCount + ' 项'));
+    }
+    if (row.t === 'entity' && side === 'mine') {
+      actions.appendChild(structSnapshotButton(row));
+    }
+    if (actions.firstChild) cell.appendChild(actions);
+    return cell;
+  }
+
+  function buildStructRow(row) {
+    var query = norm(state.semanticView.query);
+    var node = el('div', 'st-row t-' + row.t + ' k-' + (row.kind || 'same') + (row.ctx ? ' ctx' : ''));
+    node.setAttribute('data-row-id', row.id || '');
+    if (row.entityKey) node.setAttribute('data-entity-key', row.entityKey);
+    if (row.path) node.setAttribute('data-path', row.path);
+    if (row.rawRef !== undefined && row.rawRef !== null && row.rawRef >= 0) node.setAttribute('data-raw-ref', String(row.rawRef));
+    if (row.matched && query) node.classList.add('match');
+    if (row.expandable) {
+      node.addEventListener('click', function (event) {
+        if (event.target && event.target.closest && event.target.closest('button')) return;
+        if (event.target && event.target.closest && event.target.closest('.st-caret')) return;
+        toggleStructRow(row);
+      });
+    }
+    var highlight = null;
+    if ((row.t === 'leaf' || row.t === 'snap-leaf') && row.kind === 'changed' && row.leaf && row.leaf.base.present && row.leaf.mine.present) {
+      highlight = buildWordDiff(row.leaf.base.text, row.leaf.mine.text);
+    }
+    node.appendChild(buildStructCell(row, 'base', highlight));
+    node.appendChild(buildStructCell(row, 'mine', highlight));
+    return node;
+  }
+
+  function toggleStructRow(row) {
+    if (row.t === 'entity') {
+      state.struct.expandedEntities[row.entityKey] = !row.open;
+    } else if (row.t === 'fold') {
+      state.struct.openFolds[row.id] = !row.open;
+    } else if (row.t === 'node' || row.t === 'snap-node') {
+      if (row.open) state.struct.collapsedNodes[row.id] = true;
+      else delete state.struct.collapsedNodes[row.id];
+    } else {
+      return;
+    }
+    if (state.tab === 'semantic') renderSemantic();
+  }
+
+  function findLevelRow(attr, value) {
+    var box = state.semView === 'flat' ? els.semList : els.semStructList;
+    if (!box) return null;
+    var nodes = box.querySelectorAll('[' + attr + ']');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute(attr) === value) return nodes[i];
+    }
+    return null;
+  }
+
+  function flashRow(node) {
+    if (!node) return;
+    try { node.scrollIntoView({ block: 'center' }); } catch (err) { /* 忽略 */ }
+    node.classList.add('flash');
+    setTimeout(function () { node.classList.remove('flash'); }, 1600);
+  }
+
+  /** 快照变更叶子的 rawRef → semantic.concise.changes 下标：点击定位（并复制路径） */
+  function locateRawRef(rawRef) {
+    var changes = asArr(state.semantic && state.semantic.concise && state.semantic.concise.changes);
+    var change = changes[rawRef];
+    if (!change) { showToast('rawRef #' + rawRef + ' 超出 semantic.concise.changes 范围'); return; }
+    var path = str(change.path);
+    var target = findLevelRow('data-path', path);
+    if (target) {
+      flashRow(target);
+      showToast('已定位 rawRef #' + rawRef + ' · ' + path);
+      return;
+    }
+    // 当前视图被过滤 / 折叠隐藏：切回平铺两栏 + 清筛选后定位
+    state.semView = 'flat';
+    state.semanticView.kind = 'all';
+    state.semanticView.query = '';
+    state.semanticView.hideBinary = false;
+    if (els.semSearch) els.semSearch.value = '';
+    updateSemViewUi();
+    if (state.tab === 'semantic') renderSemantic(); else switchTab('semantic');
+    setTimeout(function () {
+      var node = findLevelRow('data-path', path);
+      if (node) { flashRow(node); showToast('已定位 rawRef #' + rawRef + '（平铺两栏）'); }
+      else showToast('rawRef #' + rawRef + ' 对应行被分组折叠，可展开分组后查看：' + path);
+    }, 30);
+  }
+
+  function buildStructEmptyState(view) {
+    var filtered = !!(norm(view.query) || view.kind !== 'all' || view.hideBinary);
+    if (filtered) {
+      return buildEmptyState('没有匹配的差异', '当前搜索 / 分类 /「仅非二进制」过滤下没有条目，试试清空筛选。');
+    }
+    if (state.semView === 'struct' && state.semantic && state.semantic.concise && asArr(state.semantic.concise.changes).length === 0 &&
+        state.diffMode === 'concise') {
+      return buildEmptyState('语义一致', '当前模式（精简模式）下没有未忽略的语义差异。');
+    }
+    return buildEmptyState('语义一致', '当前模式（' + MODE_LABELS[state.diffMode] + '）下没有未忽略的语义差异。');
+  }
+
+  /** 结构化双栏主渲染：S0 结构树（默认只变更 + 祖先；S1 快照按实体展开） */
+  function renderStructuredSemantic() {
+    var box = els.semStructList;
+    if (!box) return;
+    var pending = state.struct.pendingEntity;
+    if (pending) {
+      state.struct.pendingEntity = null;
+      revealEntity(pending);
+    }
+    var model = ensureStructModel();
+    syncSnapshotViews();
+    var view = state.semanticView;
+    var rows = UAStruct.flatten(model, {
+      query: view.query,
+      kind: view.kind,
+      hideBinary: view.hideBinary,
+      expandedEntities: state.struct.expandedEntities,
+      openFolds: state.struct.openFolds,
+      collapsedNodes: state.struct.collapsedNodes,
+      snapshotOpen: state.struct.snapshotOpen,
+      snapshotViews: state.struct.snapshotViews,
+      renderSeq: ++state.struct.rowSeq
+    });
+    state.struct.lastRows = rows;
+    clear(box);
+    if (!rows.length) {
+      box.appendChild(buildStructEmptyState(view));
+    } else {
+      var frag = document.createDocumentFragment();
+      rows.forEach(function (row) { frag.appendChild(buildStructRow(row)); });
+      box.appendChild(frag);
+    }
+    var changed = 0;
+    rows.forEach(function (row) {
+      if ((row.t === 'leaf' || row.t === 'snap-leaf') && !row.ctx) changed++;
+    });
+    if (els.semNote) {
+      els.semNote.textContent = (view.query ? '搜索 "' + view.query + '" · ' : '') +
+        MODE_LABELS[state.diffMode] + ' · 结构化双栏 · 可见 ' + rows.length + ' 行 / 变更 ' + changed +
+        ' 条 · 左 base / 右 mine 逐行对齐';
+    }
+    if (pending) {
+      state.struct.snapshotOpen[pending] = true;
+      setTimeout(function () { flashRow(findLevelRow('data-entity-key', pending)); }, 0);
+      ensureSnapshots().then(function () {
+        if (state.tab === 'semantic' && state.semView === 'struct') renderStructuredSemantic();
+      });
+    }
+    if (view.focusPath) {
+      var path = view.focusPath;
+      view.focusPath = null;
+      setTimeout(function () { flashRow(findLevelRow('data-path', path)); }, 0);
+    }
   }
 
   /* ================================================================== */
@@ -2477,6 +3053,20 @@
     }
 
     // 语义 diff
+    if (els.semViewToggle) {
+      els.semViewToggle.addEventListener('click', function (event) {
+        var btn = event.target.closest ? event.target.closest('[data-sem-view]') : null;
+        if (!btn) return;
+        setSemView(btn.getAttribute('data-sem-view'));
+      });
+    }
+    if (els.semOnlyChanged) {
+      els.semOnlyChanged.addEventListener('change', function () {
+        state.struct.onlyChanged = els.semOnlyChanged.checked;
+        Object.keys(state.struct.snapshotViews).forEach(function (key) { delete state.struct.snapshotViews[key]; });
+        if (state.tab === 'semantic' && state.semView === 'struct') renderSemantic();
+      });
+    }
     els.semSearch.addEventListener('input', function () {
       state.semanticView.query = els.semSearch.value;
       renderSemantic();

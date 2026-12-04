@@ -19,7 +19,7 @@
 | 视图 | 内容 |
 |---|---|
 | 概览 | 语义差异与图差异摘要、分类计数、当前「精简/完整」模式与隐藏条数、前 10 条变更直达、图 diff 每图计数 |
-| 语义 diff | **Tortoise 风格左右两栏**（左 base / 右 mine，按对象分段对齐、Changed 词级高亮、单滚动容器同步滚动；Added 仅右、Removed 仅左）；支持搜索、类别过滤、复制路径、深链接；顶部一键切换**精简 / 完整**（默认精简，不重新生成报告） |
+| 语义 diff | **默认结构化双栏**：左 base / 右 mine 同构结构化树逐行对齐（section → 对象/图/节点 → 属性 → 列表项/值），缩进/折叠、`+` 仅右 / `−` 仅左 / `~` 双侧值 + 词级高亮、派生折叠；实体头「展开完整对象」显示两侧完整结构化内容与未变上下文；顶部切换**精简 / 完整**，「平铺两栏」开关保留 v4 扁平行对照；支持搜索、类别过滤、复制路径、深链接 |
 | 节点列表 | 节点级增删/移动/属性变化（按函数图分组、过滤/搜索/明细、盲区提示） |
 | Node Graph | 节点 + pin + 连线并排/叠加 diff；6 类变更高亮、上一处/下一处、聚焦变更、搜索、pin/连线明细 |
 
@@ -31,6 +31,16 @@
 - 完整：历史行为全量展示。模式只影响展示，不影响退出码（有任一原始差异即 exit 1）。
 - 命令行对应参数 `--diff-mode=concise|full`（默认 concise），HTML 内切换不重新生成报告，选择本地记忆。
 
+**结构化双栏（默认视图）**：
+
+- **S0 客户端结构化树**：前端从内嵌 `semantic.changes[]` 的 path 层级现场构树（0 新增 payload），
+  默认只展开有变更的分支；实体/属性/值层级 + 逐行左右对齐是「结构化」的核心。
+- **S1 服务端快照**：对**被 diff 触及的对象**内嵌完整结构化快照（gzip+base64，报告仅 +0.3%/+2.2%），
+  实体头「展开完整对象」时渲染两侧完整内容；未变节点灰显为上下文（受「只看变更」开关控制），
+  `s=base` 删除实体右栏灰显「（已删除）」、`s=mine` 新增实体左栏灰显「（base 不存在）」。
+- 派生/内部数据（编译缓存、匿名 RigVM pin 等）折叠成 `◇ … N 项`；Changed/Removed 行不会被默认折叠。
+- 打开报告默认落在结构化双栏（无语义差异时回退概览）；平铺两栏保留为一键切换的高级模式。
+
 **ABP 动画蓝图**：动画图（AnimationGraph / AnimationStateGraph / AnimationStateMachineGraph /
 AnimationTransitionGraph）与 `AnimGraphNode_*` / `AnimStateNode` / `AnimStateTransitionNode` 节点同样进入
 节点列表与 Node Graph；语义 diff 额外提供 `StateMachines` 语义节（机器 / EntryState / 状态 / 过渡 from→to /
@@ -40,7 +50,9 @@ AnimationTransitionGraph）与 `AnimGraphNode_*` / `AnimStateNode` / `AnimStateT
 
 ![概览：语义与图差异 dashboard](images/blueprint-graph-diff-overview.png)
 
-![语义 diff：Tortoise 风格左右两栏（默认精简）](images/semantic-diff-two-pane.png)
+![结构化双栏语义 diff：ABP_10001 默认视图（左 base / 右 mine 同构树逐行对齐）](images/structured-two-pane.png)
+
+![展开完整对象：两侧完整结构化内容 + 灰色未变上下文](images/structured-expanded-object.png)
 
 ## 2. 快速开始
 
@@ -82,6 +94,8 @@ UAssetExporter diff --base=old.uasset --mine=new.uasset --tortoise
 |---|---|
 | 切 tab（概览/语义 diff/节点列表/Node Graph） | `1` `2` `3` `4` |
 | 语义 diff 精简 / 完整切换 | 顶部「精简 / 完整」按钮或语义页说明条按钮 |
+| 结构化 / 平铺两栏切换 | 语义页「结构化双栏 / 平铺两栏」开关 |
+| 展开完整对象 / 上下文 | 实体头「展开完整对象」按钮；「只看变更」开关控制未变上下文显示 |
 | Node Graph 缩放 | 滚轮 / `+` `-`；`0` 看全图（Fit） |
 | 聚焦变更节点包围盒 | `F` |
 | 上一处 / 下一处变更 | `[` / `]`（按钮显示 `i/N`） |
@@ -92,7 +106,8 @@ UAssetExporter diff --base=old.uasset --mine=new.uasset --tortoise
 Node Graph 默认**聚焦变更节点包围盒**（大图/有变更时），避免整图 Fit 后太小；可 `0` 看全图。
 并排模式下两侧缩放/平移同步；可切换叠加（Overlay）模式、只看有变更的节点。
 报告支持深链接：`#overview`、`#semantic`、`#semantic:binary`、`#semantic:changed:full`（附带模式）、
-`#level2`、`#level3:<图序号>`（自动化/截图用）。
+`#level2`、`#level3:<图序号>`（自动化/截图用）；结构化视图专属：`#semantic:struct`、`#semantic:flat`、
+`#semantic:struct:entity:<urlencoded entityKey>`（自动展开该实体完整对象快照）。
 
 ![Node Graph：默认聚焦变更、连线变更明细](images/blueprint-graph-diff-level3.png)
 ![ABP 状态机图 diff：Locomotion 状态机（左 base / 右 mine）](images/anim-state-machine-graph.png)
@@ -113,12 +128,18 @@ Node Graph 默认**聚焦变更节点包围盒**（大图/有变更时），避�
    进入导出树后由既有 DiffEngine 自动参与语义 diff；
 5. **图语义 diff**：按 `nodeGuid` 匹配节点、`(nodeGuid,pinGuid)` 匹配 pin、无向逻辑边去重后比较连线，
    输出 `GraphDiffSummary`；
-6. **报告**：把两侧数据、图 diff 摘要、**完整语义变更条目（含精简/完整两种口径）**内嵌进单文件 HTML
-   （内嵌压缩后的 viewer 资源），浏览器端渲染两栏语义 diff 与交互。报告内嵌图文档会裁剪等价默认值以减小体积。
+6. **结构化双栏**：前端从 `semantic.changes[]` 的 path 层级现场构建结构化树（S0，0 新增 payload：
+   实体/属性/值层级、逐行对齐、折叠/派生折叠/友好值）；服务端 `Presentation/SnapshotBundleBuilder` 对
+   被 diff 触及的对象生成完整结构化快照（marked JSON tree，变更叶子 `["@",left,right,rawRef]`），
+   gzip+base64 后作为 `presentation.snapshots` 附加进内嵌 JSON（缺省时不出现，旧报告兼容），供
+   「展开完整对象/上下文」使用；
+7. **报告**：把两侧数据、图 diff 摘要、**完整语义变更条目（含精简/完整两种口径）**与结构化快照内嵌进单文件 HTML
+   （内嵌压缩后的 viewer 资源），浏览器端渲染结构化双栏/平铺两栏/图视图与交互；报告内嵌图文档会裁剪等价默认值以减小体积。
 
 性能（UE 5.6.1、本机实测）：131 节点蓝图解码约 7–12ms/资产；ABP_10001（60 图 / 277 节点）图提取与
-图 diff 约 0.5–1s/资产；典型蓝图报告约 460KB，ABP 报告约 1.1MB（含全部动画节点图数据），非蓝图报告约 115KB；
-CR_10001 语义 diff 约 1–2s / 峰值 63MB（原先 UAssetAPI 内存放大无法生成）。
+图 diff 约 0.5–1s/资产；HTML 报告生成 ABP 约 2.3s / CR 约 2.3s（含图提取与快照构建；快照构建本身
+ABP 0.8ms / CR 5.5ms）；报告体积 ABP 约 1.17MB（含全部动画节点图数据）、CR_10001 约 503KB、
+普通蓝图/DataTable 报告通常 100–500KB；结构化视图首屏 DOM 行 ABP 126 / CR 190。
 
 ## 4. 支持范围与限制
 
@@ -135,6 +156,11 @@ CR_10001 语义 diff 约 1–2s / 峰值 63MB（原先 UAssetAPI 内存放大无
 - 节点标题为启发式（如函数/变量 member name），仅用于展示，不参与差异判定；
 - 大图可读性：Node Graph 默认聚焦变更包围盒，可 `F`/`[` `]`/缩放/搜索；超大蓝图（上千节点）渲染性能有限；
 - 同名动画图（35 个 `Transition`）显示为 `Transition (AnimStateTransitionNode_N)`（稳定、可读，但与编辑器内图名不同）；
+- **结构化双栏范围**：完整对象快照只对「被 diff 触及的对象」内嵌（单实体 ≤16KB；`AnimBlueprintExtension_*`
+  等编译派生实体不嵌），未改动对象只显示变更行与祖先层级；CR 匿名 RigVM pin 在 P0 显示导出名（`A#38`），
+  可读 owner 名（如 `AddShoulderL.A`）属 P1 元数据增强；
+- **P2 规划**：最早期版本「导出两份 YAML 用外部工具看结构化文本」仍可用 `diff --gui`；内置「原始 YAML 全文
+  两栏」对照模式尚未实现（P2），当前以对象/属性语义树替代全文文本对照；
 - Tortoise 模式依赖系统默认浏览器；报告写在 `%TEMP%` 下（同资产对覆盖同一文件），不会自动清理；
 - 报告为单文件自包含：不得引入外链；如用浏览器“打印为 PDF”可得到静态存档；
 - 不做三路合并（merge）。
@@ -147,11 +173,12 @@ CR_10001 语义 diff 约 1–2s / 峰值 63MB（原先 UAssetAPI 内存放大无
 | `src/UAssetExporter/AnimGraph/` | ABP 动画状态机语义提取（`AnimStateMachineExtractor`：机器/状态/过渡 from→to/规则图/绑定动画节点） |
 | `src/UAssetExporter/Parsing/` | 统一加载入口 `AssetLoader` + 两阶段安全解析（ControlRig 病态类回退、内存预算） |
 | `src/UAssetExporter/Diff/` | 对象树 diff、精简/完整分类（`ConciseDiffRules/DiffClassification`）、格式化器 |
-| `src/UAssetExporter/BlueprintGraph/Render/GraphHtmlReport.cs` | HTML 报告生成入口（内嵌 JSON：完整语义 changes + 双模式计数 + 图文档 + 摘要） |
-| `src/UAssetExporter/Resources/GraphViewer/` | 内嵌 viewer 资源（压缩产物：模板/JS/CSS，含两栏语义 diff 与模式切换） |
+| `src/UAssetExporter/Presentation/` | S1 结构化快照构建（`SnapshotBundleBuilder`/`ExportTreeNavigator`/`ReportValueFormatter`） |
+| `src/UAssetExporter/BlueprintGraph/Render/GraphHtmlReport.cs` | HTML 报告生成入口（内嵌 JSON：完整语义 changes + 双模式计数 + 图文档 + 结构化快照 + 摘要） |
+| `src/UAssetExporter/Resources/GraphViewer/` | 内嵌 viewer 资源（压缩产物：模板/JS/CSS，含结构化双栏/平铺两栏/图视图；预算 ≤170KB） |
 | `src/UAssetExporter/TortoiseDiffSetup.cs` | Tortoise diff viewer 注册（`--tortoise` 命令） |
-| `tools/graph-viewer/` | viewer **可读源码** + terser/csso 压缩脚本（改 UI 时改这里） |
-| `tests/UAssetExporter.Tests/Graph*Tests.cs`、`AnimGraphTests.cs`、`DiffModeTests.cs` | 图提取/图 diff/HTML/ABP/精简模式回归测试 |
+| `tools/graph-viewer/` | viewer **可读源码**（`app.js`/`structured.cjs`/`diff.js`） + terser/csso 压缩脚本（改 UI 时改这里） |
+| `tests/UAssetExporter.Tests/Graph*Tests.cs`、`AnimGraphTests.cs`、`DiffModeTests.cs`、`PresentationSnapshotTests.cs` | 图提取/图 diff/HTML/ABP/精简模式/S1 快照回归测试 |
 
 ## 6. 验证
 
@@ -161,8 +188,13 @@ CR_10001 语义 diff 约 1–2s / 峰值 63MB（原先 UAssetAPI 内存放大无
 - ABP_10001 真实版本对：图提取 60 图 / 277 节点 / 529 pins / 450 条有向连线；状态机未改的版本对
   `StateMachines` 差异 = 0、Locomotion 图 JSON 两侧一致；lead 提供的「交换过渡 pin 块」mutant 在默认精简模式
   输出 8 条 from→to 语义变化（exit 1），Node Graph 同时报告 pin/连线变化；
-- 生产化回归：`dotnet test tests/UAssetExporter.Tests` 全绿 —— **174 用例**（基线 119 + 本轮新增 55），
-  覆盖提取基线、图 diff、HTML 两栏/双模式/体积/无外链、CLI 退出码矩阵、Tortoise 模式、ABP 状态机、
-  CR 安全解析等价性与精简/完整分类；约 68s；
-- 独立验证由独立代理执行（构建/测试/CLI/Tortoise/HTML 截图/CR 内存与耗时/代码审查），
-  本轮证据见 `artifacts/tmp/verify/REPORT.md`（本地记录，不入库）。
+- **结构化双栏（第五轮 P0）**：ABP_10001 默认结构化视图 126 行 / 11 实体组（默认激活 semantic tab），
+  CR_10001 190 行 / 39 实体组；`presentation.snapshots` ABP 9 实体 / 46 个变更 4 元组 / 559 节点
+  （gzip 2,468B → base64 3,292 字符）、CR 151 实体 / 803 个 4 元组 / 1,662 节点（gzip 8,276B → base64 11,036 字符）；
+  报告增量 ABP +0.30% / CR +2.24%；实体快照 join 100%（ABP 9/9、CR_10001 151/151、CR_10003 151/151），
+  rawRef 抽查越界 0；平铺两栏回归 79/803 行 `.sem-row`，稳定标记与文案保留；无语义差异回退概览；
+- 生产化回归：`dotnet test tests/UAssetExporter.Tests` 全绿 —— **188 用例**（174 基线 + 14 新增），
+  覆盖提取基线、图 diff、HTML 结构化双栏/平铺两栏/双模式/体积/无外链、CLI 退出码矩阵、Tortoise 模式、
+  ABP 状态机、CR 安全解析等价性、S1 快照 schema/rawRef/确定性等；另有前端 `node --test` 19 用例；
+- 独立验证由独立代理执行（构建/测试/CLI/Tortoise/HTML headless/体积与性能/代码审查），
+  本轮证据见 `artifacts/tmp/verify/round5/REPORT.md`（本地记录，不入库）。

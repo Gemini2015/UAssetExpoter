@@ -2,7 +2,9 @@
  * 蓝图 graph diff HTML 报告的可读源码 → 生产资源压缩脚本。
  *
  * 输入（可读源码，人工维护）：
- *   tools/graph-viewer/src/{app.js, diff.js, styles.css, report-template.html}
+ *   tools/graph-viewer/src/{structured.cjs, app.js, diff.js, styles.css, report-template.html}
+ *   —— structured.cjs 是语义 diff 结构化双栏的核心（纯函数，node:test 可 require 测试），
+ *      压缩时拼接到 app.js 资源前部（浏览器 window.UAStruct），不新增第 5 个内嵌资源。
  * 输出（构建产物，随程序集内嵌）：
  *   src/UAssetExporter/Resources/GraphViewer/{app.js, diff.js, styles.css, report-template.html}
  *
@@ -30,6 +32,8 @@ const sourceDir = path.join(here, 'src');
 const resourceDir = path.join(repoRoot, 'src', 'UAssetExporter', 'Resources', 'GraphViewer');
 
 const files = ['app.js', 'diff.js', 'styles.css', 'report-template.html'];
+// app.js 资源 = structured.cjs（结构化双栏核心，供 node:test 直接 require）+ app.js（UI）
+const appSourceParts = ['structured.cjs', 'app.js'];
 const requiredPlaceholders = [
   'DOC_TITLE',
   'SOURCE_BADGE',
@@ -53,7 +57,20 @@ for (const name of files) {
     console.error(`缺少可读源文件: ${full}`);
     process.exit(1);
   }
-  originals[name] = fs.readFileSync(full, 'utf8');
+  if (name === 'app.js') {
+    const parts = [];
+    for (const part of appSourceParts) {
+      const partPath = path.join(sourceDir, part);
+      if (!fs.existsSync(partPath)) {
+        console.error(`缺少可读源文件: ${partPath}`);
+        process.exit(1);
+      }
+      parts.push(fs.readFileSync(partPath, 'utf8'));
+    }
+    originals[name] = parts.join('\n;\n');
+  } else {
+    originals[name] = fs.readFileSync(full, 'utf8');
+  }
 }
 
 const missing = requiredPlaceholders.filter((p) => !originals['report-template.html'].includes('{{' + p + '}}'));

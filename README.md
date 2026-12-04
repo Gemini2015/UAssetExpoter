@@ -12,8 +12,12 @@
 - **精简 / 完整两种语义 diff 模式**：默认**精简**，自动隐藏 UE 序列化机制引入的噪声（imports 索引漂移、
   `PathSegmentStartIndex` 等簿记字段、`RawSerialHash` 等字节兜底、存档派生元信息），只留人类主动改动的语义差异；
   `--diff-mode=full` 可看全部历史行为数据。HTML 报告内可一键切换并显示隐藏条数。
-- **蓝图 / 动画蓝图 node graph 可视化 diff**：`diff --format=html` 生成**单文件自包含 HTML 报告**（无外网依赖、双击可开），
-  语义 diff 采用 **Tortoise 风格左右两栏对照**（左 base / 右 mine，行对齐 + 词级高亮），并提供档 2 节点列表 diff、
+- **结构化双栏语义 diff（默认视图）**：`diff --format=html` 生成的单文件 HTML 报告，语义 diff 默认即
+  **结构化双栏**——左 BASE / 右 MINE 同构结构化树逐行对齐（对象 → 属性 → 列表项 → 值，缩进/折叠/词级高亮），
+  每行人类可读（值友好化、原始值 tooltip）；派生/内部数据折叠成 `◇ … N 项`；实体头可「展开完整对象」查看
+  两侧完整结构化内容与未变上下文（服务端压缩快照，gzip+base64 内嵌，报告体积仅 +0.3%/+2.2%）。
+  平铺两栏（v4 的扁平行视图）完整保留为一键切换的高级模式。
+- **蓝图 / 动画蓝图 node graph 可视化 diff**：同一份单文件 HTML 报告还提供档 2 节点列表 diff、
   档 3 节点/pin/连线拓扑 diff；ABP 的 AnimationGraph / AnimationStateMachineGraph / AnimationStateGraph /
   AnimationTransitionGraph 已在覆盖范围内（ABP_10001 实测 60 图 / 277 节点 / 450 条连线）；离线静态解析 Extras，
   无需 UE 编辑器；详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
@@ -26,7 +30,7 @@
 - **兜底覆盖**：对 UAssetAPI 无法语义解码的二进制载荷输出稳定 hash（`RawDataHash` / `RawSerialHash` /
   `Payloads.*` / `ExtrasHash`），保证网格、纹理、音频等大块数据的变化不会被静默丢失。
 - **Tortoise 集成**：一条 `setup` 命令注册为 `.uasset` / `.umap` 的 diff viewer；Tortoise 里 Diff 打开的
-  单文件报告即为两栏对照 + 默认精简的完整 diff。
+  单文件报告默认即结构化双栏 + 精简的完整 diff（并可切平铺两栏/完整模式）。
 - **健壮性**：解析看门狗 + 两阶段安全解析（内存预算 / 单导出容错）防止异常资产拖垮机器；临时文件并发安全；确定性输出。
 
 ### 导出覆盖范围
@@ -64,9 +68,10 @@
   - 只看**展示**、不改差异判定：两种模式下只要存在任一原始差异，退出码同为 `1`；`--ignore*` 仍优先于模式展示。
 - **完整 uasset diff 可视化（`--format=html` / `--tortoise`）**：单文件 HTML 报告，四个视图：
   - **概览**：语义差异与图差异摘要、分类计数、当前模式与隐藏条数、前 10 条变更直达；
-  - **语义 diff**：**Tortoise 风格左右两栏**（左 base / 右 mine、按对象分段对齐、Changed 词级高亮、
-    两栏同步滚动；Added 仅右栏、Removed 仅左栏），支持搜索/分类过滤/复制路径/深链接；
-    顶部可一键切换**精简 / 完整**（默认精简，切换不重新生成报告，选择本地记忆）；
+  - **语义 diff**：默认**结构化双栏**——左 BASE / 右 MINE 同一棵结构化树逐行对齐（对象/图/节点 → 属性 →
+    列表项 → 值），`+` 仅右、`−` 仅左、`~` 两侧值 + 词级高亮，空侧细窄占位；支持缩进/折叠、派生折叠、
+    搜索/分类过滤/复制路径/深链接，顶部可切换精简 / 完整（默认精简）；实体头「展开完整对象」显示两侧完整
+    结构化内容与未变上下文（压缩快照）；「平铺两栏」开关保留 v4 的扁平行高级视图；
   - **节点列表**：节点增删/移动/属性变化（档 2）；
   - **Node Graph**：节点 + pin + 连线并排/叠加可视化，6 类变更高亮、上一处/下一处、聚焦变更、搜索与明细（档 3）；
     动画蓝图的状态机 / 动画 / 过渡图与蓝图函数图一并覆盖。
@@ -86,11 +91,30 @@
 
 ![概览：语义与图差异 dashboard](docs/images/blueprint-graph-diff-overview.png)
 
-![语义 diff：Tortoise 风格左右两栏（左 base / 右 mine）](docs/images/semantic-diff-two-pane.png)
-
 ![Node Graph diff：默认聚焦变更，显示连线变动与明细](docs/images/blueprint-graph-diff-level3.png)
 
 ![ABP 动画状态机图 diff：Locomotion 状态机（左 base / 右 mine）](docs/images/anim-state-machine-graph.png)
+
+### 结构化双栏语义 diff（默认视图）
+
+`--format=html` / `--tortoise` 报告的语义 diff 默认是**结构化双栏**：左右两侧同一棵结构化树逐行对齐，
+内容按 UE 对象层级组织（资产 → 导出对象/图/节点 → 属性 → 列表项/值），而不是"一条条路径行"。
+默认只展开有变更的分支，派生/内部数据折叠；点实体头的「展开完整对象」可看到该对象两侧完整结构化内容与
+未变上下文（服务端快照 gzip+base64 内嵌，ABP +0.3% / CR +2.2% 报告体积）。「平铺两栏」开关可切回 v4 的
+扁平行对照；打开报告默认落在该视图（无差异时回退概览）。
+
+ABP_10001 旧版本→新版本 实测：79 条变更 → **126 行结构化视图 / 11 个实体组**（默认可见行数），
+ControlRig 自定义 pin、变量读取节点、MouthRotation 删除按对象层级一眼可见：
+
+![结构化双栏：ABP_10001 默认视图（左 base / 右 mine，逐行对齐）](docs/images/structured-two-pane.png)
+
+「展开完整对象」后可见完整对象结构与灰色未变上下文（下图为关闭「只看变更」时）：
+
+![展开完整对象：两侧完整结构化内容 + 未变上下文](docs/images/structured-expanded-object.png)
+
+CR_10001 同样默认结构化双栏（匿名 RigVM pin 内部导出折叠成 `◇` 组，变量/节点/连线可读）：
+
+![结构化双栏：CR_10001（匿名 RigVM pin 折叠、变量/节点/连线可读）](docs/images/structured-cr.png)
 
 ### ControlRig diff 示例
 
@@ -108,10 +132,10 @@ GetShoulderR 等）与 Links 变化均可读，diff 约 1.2s / 峰值 62MB：
 的 `.uasset` / `.umap` diff viewer。配置成功后会弹出提示框。
 
 配置完成后，在 TortoiseSVN/TortoiseGit 中对资产执行 **Diff** 时，会生成**单文件 HTML 报告**并用系统默认浏览器打开：
-报告默认以**精简模式**展示**左右两栏**语义 diff（左 base / 右 mine，顶部可一键切「完整」查看全部历史条目），
-并附带蓝图 / 动画蓝图 node graph diff（概览 / 语义 diff / 节点列表 / Node Graph 四个视图）。升级到本版本后请
-**重新运行一次 `UAssetExporter setup`** 以迁移旧的 diff 命令；报告写入
-`%TEMP%\UAssetExporter\tortoise\<hash>\diff.html`（同一资产对重复 diff 覆盖同一文件）。
+报告默认落在**结构化双栏**语义 diff（左 base / 右 mine 同构结构化树逐行对齐，默认精简；顶部可切「完整」或
+「平铺两栏」，实体头可「展开完整对象」看两侧完整内容与上下文），并附带蓝图 / 动画蓝图 node graph diff
+（概览 / 语义 diff / 节点列表 / Node Graph 四个视图）。升级到本版本后请**重新运行一次 `UAssetExporter setup`**
+以迁移旧的 diff 命令；报告写入 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html`（同一资产对重复 diff 覆盖同一文件）。
 
 > 仍可通过 `diff --gui` 使用旧的外部 diff 工具模式（导出 YAML 后调用 TortoiseGUI/VS Code）。
 
@@ -148,7 +172,7 @@ UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--
 
 - 不指定 `--format/--output/--quiet/--gui/--tortoise`：旧 GUI 模式（兼容旧版 Tortoise 注册；退出码恒 0）。
 - 指定 `--format=console|text|markdown|json|html`：报告模式（不启动 GUI；退出码 0/1/2）。
-  `html` 生成单文件自包含可视化报告（两栏语义 diff + 节点列表 + node graph；见
+  `html` 生成单文件自包含可视化报告（结构化双栏语义 diff + 节点列表 + node graph；见
   [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)）。
 - `--diff-mode=concise|full`：语义 diff 展示模式（默认 `concise`，隐藏 UE 序列化机制噪声；见下文）。
 - `--tortoise`：生成 HTML 报告并自动用默认浏览器打开（Tortoise 集成用；与 `--format/--output/--quiet/--gui` 互斥；退出码恒 0）。
@@ -252,7 +276,7 @@ UAssetExporter diff --base=old.uasset --mine=new.uasset --quiet
 # 精简 / 完整模式（默认精简；完整模式查看全部历史条目）
 UAssetExporter diff --base=ABP_old.uasset --mine=ABP_new.uasset --format=console --diff-mode=full
 
-# 单文件 HTML 报告（语义 diff 默认两栏 + 精简，可切换完整；含动画状态机图）
+# 单文件 HTML 报告（语义 diff 默认结构化双栏 + 精简，可切平铺两栏/完整；含动画状态机图）
 UAssetExporter diff --base=ABP_old.uasset --mine=ABP_new.uasset --format=html --output=abp-diff.html
 ```
 
@@ -283,9 +307,13 @@ UAssetExporter diff --base=ABP_old.uasset --mine=ABP_new.uasset --format=html --
 # Debug 编译
 dotnet build src/UAssetExporter/UAssetExporter.csproj
 
-# 运行测试（xUnit，174 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
-# 蓝图图提取/图 diff/HTML 报告、ABP 动画状态机、CR 安全解析等价性、精简/完整模式与两栏报告等）
+# 运行测试（xUnit，188 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
+# 蓝图图提取/图 diff/HTML 报告、ABP 动画状态机、CR 安全解析等价性、精简/完整模式、
+# 结构化双栏/快照 presentation/平铺两栏兼容等）
 dotnet test tests/UAssetExporter.Tests/UAssetExporter.Tests.csproj
+
+# 前端结构化双栏纯函数单测（path 解析/树构建/快照解码/友好值）
+cd tools/graph-viewer; node --test tools/graph-viewer/test
 
 # Release 编译 + 打包（推荐）
 publish.bat
@@ -313,10 +341,15 @@ publish.bat
   实测 UE 5.6.1；`--ignore*` 忽略规则只作用于语义 diff、不影响图 diff；节点标题为启发式展示，
   不参与差异判定；超大蓝图（上千节点）渲染性能有限。**大图可读性**：Node Graph 默认聚焦变更包围盒，
   可 `F` 聚焦变更、`[`/`]` 上一处/下一处、滚轮缩放/拖拽，或 `0` 看全图。
-- **HTML 报告体积 / 耗时**：动画蓝图报告内嵌全部图数据（含动画节点属性），ABP_10001 约 1.1 MB；
-  单文件仍可 `file://` 直接打开，普通蓝图/DataTable 报告通常 100–500 KB。HTML/`--tortoise` 模式会为图提取
-  再加载一次两侧资产（语义导出 + 图提取各一次），CR 类资产报告耗时约为 console 的 2 倍（约 2s）；
-  安全解析的降级提示可能在 stderr 出现两次（两次加载各一条），不影响结果。
+- **HTML 报告体积 / 耗时**：动画蓝图报告内嵌全部图数据（含动画节点属性）与结构化前端资源，ABP_10001 约
+  1.17 MB、CR_10001 约 503 KB（相对上一版 +4.7% / +13.5%，其中快照数据仅 +0.3% / +2.2%）；
+  单文件仍可 `file://` 直接打开。HTML/`--tortoise` 模式会为图提取再加载一次两侧资产（语义导出 + 图提取各一次），
+  CR 类资产报告耗时约为 console 的 2 倍（约 2.3s）；安全解析的降级提示可能在 stderr 出现两次（两次加载各一条），不影响结果。
+- **结构化双栏范围**：默认只对「被 diff 触及的对象」内嵌完整快照（单实体 ≤16KB；`AnimBlueprintExtension_*`
+  等编译派生实体不嵌），因此未改动对象不能展开完整内容，但变更行与祖先层级始终可见；CR 匿名 RigVM pin
+  在 P0 仍显示导出名（如 `A#38`），可读 owner 名（`AddShoulderL.A`）在 P1 元数据增强中补齐。
+- **P2 规划**：最早期版本「导出两份 YAML 用外部 diff 工具看结构化文本」的体验仍可通过 `diff --gui` 使用；
+  内置的「原始 YAML 全文两栏」对照模式（P2）尚未实现，当前结构化双栏以对象/属性语义树替代全文文本对照。
 - **Tortoise 模式（`--tortoise`）**：报告写在 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html` 并用默认浏览器打开；
   同一资产对重复 diff 覆盖同一文件；设置 `UASSET_EXPORTER_DISABLE_GUI=1` 可禁止自动打开（只生成报告）。
   升级后需重新运行 `UAssetExporter setup` 以迁移旧注册命令（注册命令未变，仍带 `--tortoise`）。
@@ -341,10 +374,12 @@ src/UAssetExporter/
 ├── Converters/                # PropertyData → 可序列化对象、引用解析、确定性格式化
 ├── Diff/                      # 对象树 diff 引擎、路径、忽略规则、格式化器、解析看门狗、精简/完整分类
 ├── Parsing/                   # 统一加载入口 + 两阶段安全解析（逐导出一致性顺序、内存预算、fail-closed）
+├── Presentation/              # S1 结构化快照（被改动对象完整子树 → gzip+base64，供「展开完整对象」）
 ├── BlueprintGraph/            # 蓝图/动画图数据静态解码（Extras/pin/连线）、图语义 diff、HTML 报告渲染
-├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入）
+├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入；预算 ≤170KB）
 └── DiffToolFinder.cs / TortoiseDiffSetup.cs   # 外部 GUI diff 工具与 Tortoise 注册
-tools/graph-viewer/            # HTML 报告前端可读源码 + terser/csso 压缩脚本（改 UI 时改这里）
+tools/graph-viewer/            # HTML 报告前端可读源码（app.js / structured.cjs / diff.js / styles / 模板）
+                               # + terser/csso 压缩脚本（改 UI 时改这里）
 ```
 
 > HTML 报告前端：`Resources/GraphViewer/` 是压缩产物；可读源码与压缩脚本在 `tools/graph-viewer/`，

@@ -11,6 +11,7 @@ using UAssetExporter.BlueprintGraph.Render;
 using UAssetExporter.Diff;
 using UAssetExporter.Exporters;
 using UAssetExporter.Parsing;
+using UAssetExporter.Presentation;
 
 const string usage = @"UAssetExporter - 将 UE .uasset 文件转换为可读格式，并对两个资产做语义化 diff
 
@@ -37,7 +38,8 @@ Options:
   --blueprint-detail=<level>    蓝图详细程度: minimal|full [default: minimal]
   --engine-version=<ver>        UE 版本: 5.0-5.6 [default: 5.6]
   --format=<format>             diff 报告格式: console|text|markdown|json|html（不启动 GUI，退出码 0/1/2）；
-                                html 为可视化报告（语义 diff + 图 diff + 单文件自包含 HTML）
+                                html 为单文件自包含可视化报告（默认结构化双栏语义 diff + 图 diff；
+                                「平铺两栏」保留为高级切换视图）
   --quiet                       diff 只返回退出码，不输出报告内容
   --gui                         diff 强制使用外部 GUI diff 工具（不能与 --format/--output/--quiet 同时使用；legacy GUI 退出码恒为 0）
   --tortoise                    diff 的 TortoiseSVN/TortoiseGit 集成模式：生成完整 HTML 报告并用默认浏览器打开
@@ -402,7 +404,7 @@ static int RunDiff(IDictionary<string, ValueObject> arguments)
 
     var reportFormat = format ?? (outputPath is not null ? "text" : "console");
     if (reportFormat == "html")
-        return RunHtmlReportMode(report, outputPath, quiet, basePath, minePath, ueVersion);
+        return RunHtmlReportMode(report, outputPath, quiet, basePath, minePath, ueVersion, baseRoot, mineRoot);
 
     return RunReportMode(report, reportFormat, outputPath, quiet, basePath, minePath);
 }
@@ -516,12 +518,14 @@ static int RunHtmlReportMode(
     bool quiet,
     string basePath,
     string minePath,
-    EngineVersion ueVersion)
+    EngineVersion ueVersion,
+    IReadOnlyDictionary<string, object?> baseRoot,
+    IReadOnlyDictionary<string, object?> mineRoot)
 {
     (string Html, GraphDiffResult? GraphDiff, GraphExtractionResult BaseGraph, GraphExtractionResult MineGraph, List<string> DegradationWarnings) built;
     try
     {
-        built = BuildHtmlReportContent(report, basePath, minePath, ueVersion);
+        built = BuildHtmlReportContent(report, basePath, minePath, ueVersion, baseRoot, mineRoot);
     }
     catch (Exception exception)
     {
@@ -577,13 +581,16 @@ static int RunHtmlReportMode(
 
 /// <summary>
 /// --format=html 与 --tortoise 共用的报告内容构建：图提取（失败降级 warning）→ 两侧均支持才图 diff →
-/// GraphHtmlReport.Render。渲染级异常向上抛，由调用方决定语义（报告模式 exit 2；--tortoise 写 diff-error.txt 后 exit 0）。
+/// S1 结构化快照（fail-safe，失败/无实体时省略 presentation）→ GraphHtmlReport.Render。
+/// 渲染级异常向上抛，由调用方决定语义（报告模式 exit 2；--tortoise 写 diff-error.txt 后 exit 0）。
 /// </summary>
 static (string Html, GraphDiffResult? GraphDiff, GraphExtractionResult BaseGraph, GraphExtractionResult MineGraph, List<string> DegradationWarnings) BuildHtmlReportContent(
     DiffReport report,
     string basePath,
     string minePath,
-    EngineVersion ueVersion)
+    EngineVersion ueVersion,
+    IReadOnlyDictionary<string, object?> baseRoot,
+    IReadOnlyDictionary<string, object?> mineRoot)
 {
     var extraWarnings = new List<GraphWarning>();
     var degradationWarnings = new List<string>();
@@ -614,10 +621,34 @@ static (string Html, GraphDiffResult? GraphDiff, GraphExtractionResult BaseGraph
         MineGraph = mineGraph,
         GraphDiff = graphDiff,
         SemanticDiff = report,
+        Presentation = BuildPresentationPayload(report, baseRoot, mineRoot),
         ExtraWarnings = extraWarnings,
     });
 
     return (html, graphDiff, baseGraph, mineGraph, degradationWarnings);
+}
+
+/// <summary>
+/// S1 结构化快照 payload 构建（fail-safe）：任何异常/无可嵌入实体时返回 null → 报告不出现 presentation，
+/// 退出码与差分结果不受影响。性能目标 &lt;20ms/对（纯内存树，不重新解析资产）。
+/// </summary>
+static IReadOnlyDictionary<string, object?>? BuildPresentationPayload(
+    DiffReport report,
+    IReadOnlyDictionary<string, object?> baseRoot,
+    IReadOnlyDictionary<string, object?> mineRoot)
+{
+    try
+    {
+        return SnapshotBundleBuilder.TryBuild(baseRoot, mineRoot, report)?.Payload;
+    }
+    catch (Exception exception)
+    {
+        // S1 是纯展示增强：构建失败按缺省处理（与上一轮 presentation fail-safe 契约一致）。
+        // 输出一条可诊断警告（不影响 exit code/差分结果），避免"展开完整对象为什么没有"无法排查。
+        Console.Error.WriteLine(
+            "警告: 结构化快照(presentation)构建失败，已降级为仅结构化变更树：" + DescribeException(exception));
+        return null;
+    }
 }
 
 /// <summary>提取单侧图文档：独立 ParseWatchdog + 独立 try/catch，失败降级为 warning（不使命令失败）。</summary>
@@ -714,7 +745,7 @@ static int RunTortoiseDiff(
             Mode = diffMode,
         });
 
-        html = BuildHtmlReportContent(report, basePath, minePath, ueVersion).Html;
+        html = BuildHtmlReportContent(report, basePath, minePath, ueVersion, baseRoot, mineRoot).Html;
     }
     catch (Exception exception)
     {

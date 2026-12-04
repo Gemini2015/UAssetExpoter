@@ -36,7 +36,10 @@ tests/
 │   ├── AnimGraphTests.cs           # ABP 图提取、StateMachines 语义、真实对无伪差异、变体检出
 │   ├── SafeParseTests.cs / SafeParseEquivalenceTests.cs / SafeParseDegradationTests.cs
 │   ├── SafeParseControlRigTests.cs / SafeParseControlRigCliTests.cs  # CR 安全解析/等价性/降级
+│   ├── PresentationSnapshotTests.cs  # S1 结构化快照：gzip 解码/schema/rawRef/噪声/确定性/CLI 接线
 │   └── CliTests.cs                 # CLI 集成与退出码（含 legacy GUI、--gui 互斥/接线、watchdog 环境变量）
+├── ../tools/graph-viewer/test/     # 前端结构化双栏纯函数单测（node --test）
+│   └── structured.test.mjs         # path 解析/实体键/树构建/快照解码/友好值
 └── smoke/
     └── smoke-export.ps1            # 全 Content 冒烟导出脚本（不纳入 xunit）
 ```
@@ -135,17 +138,21 @@ Debug 版导出器导出到 `artifacts/tmp/smoke/`，单个失败不中断，最
 - 每次运行会清空 `artifacts/tmp/smoke/`（脚本已校验该目录必须在 `<repo>\artifacts\tmp` 下）。
 - `-KnownLimitationAssets` 名单保留作兼容；第四轮后 5 个 ControlRig 资产均可在 90s 内正常导出。
 
-## 最近一次验证结果（2026-12-03，第四轮 diff 体验优化交付）
+## 最近一次验证结果（2026-12-04，第五轮 P0「结构化双栏」交付）
 
 - `dotnet test tests\UAssetExporter.Tests\UAssetExporter.Tests.csproj --nologo -v q`：
-  **174 通过 / 0 失败 / 0 跳过**（约 68s；基线 119 + 精简/完整模式 13 + ABP 6 + 安全解析 36）。
-- 真实语料端到端（相邻两个版本，内部项目真实语料）：
-  - ABP_10001/10003/10004：图 60–62 图 / 277–279 节点；默认精简 77–79 条（隐藏 136–200 条噪声），
-    完整模式 278 条左右；状态机未改 → `StateMachines` 差异 0；--format=html 报告两栏可用（ABP 约 1.1MB）。
-  - CR_10001/10003/10004：diff 成功 exit=1，约 1.2–2.3s、峰值 59–67MB（原 UAssetAPI 内存放大 exit 2）。
-  - DA_PlayerModel_*：2 条新增语义差异，精简/完整一致。
-  - 大 ControlRig `CR_Mannequin_Body.uasset`（17MB）：export 约 13.4s / 峰值 323MB（此前约 288–322s / 10GB+），
-    2151 个 RigVMLink/RigHierarchy/RigVM 导出回退原始字节（stderr 汇总警告）。
-- 受控变异：交换 ABP 过渡节点 Extras（等价改接状态机连线）在默认精简模式输出 8 条 from→to 语义变化（exit=1）。
-- Tortoise 模式（`UASSET_EXPORTER_DISABLE_GUI=1`）：exit=0，报告写入 `%TEMP%\UAssetExporter\tortoise\<hash>\diff.html`。
-- 证据/截图：`artifacts/tmp/lead-recon/acceptance/`（34 项全 PASS）、`artifacts/tmp/verify/REPORT.md`。
+  **188 通过 / 0 失败 / 0 跳过**（174 基线 + 14 新增：S1 快照 schema/rawRef/噪声/确定性/CLI 接线；
+  资源预算用例已按用户确认上调至 170,000B，实测 166,367B）。
+- 前端纯函数单测：`cd tools/graph-viewer && node --test test/structured.test.mjs` —— **19/19 通过**。
+- 真实语料端到端（相邻两个版本，内部项目真实语料；`--format=html`）：
+  - ABP_10001：默认结构化双栏（126 行 / 11 实体组，默认激活 semantic tab）；`presentation` 9 实体 /
+    46 个变更 4 元组 / 559 节点（gzip 2,468B → base64 3,292 字符）；报告 1,167,826B（+4.69%，快照仅 +0.30%）；
+    生成约 2.3s；展开完整对象（深度链接）headless 验证通过。
+  - CR_10001：结构化双栏 190 行 / 39 实体组；`presentation` 151 实体 / 803 个 4 元组 / 1,662 节点
+    （gzip 8,276B → base64 11,036 字符）；报告 503,194B（+13.47%，快照仅 +2.24%）；生成约 2.3s。
+  - 平铺两栏回归：`.dl-row/.sem-row` 各 79（ABP）/803（CR）条；稳定标记与文案全部保留。
+  - 无语义差异报告自动回退概览；`--format=json` 无 presentation 字段（旧契约不变）；
+    `--tortoise` 报告同样内嵌可解压快照、exit=0。
+- 大 ControlRig / ABP 图提取 / CR 安全解析等既有能力回归全绿。
+- 证据：`artifacts/tmp/lead-recon/round5/acceptance-summary.json`（20 项全 PASS）、
+  `artifacts/tmp/frontend/REPORT.md`、`artifacts/tmp/backend/REPORT.md`、`artifacts/tmp/verify/round5/REPORT.md`。
