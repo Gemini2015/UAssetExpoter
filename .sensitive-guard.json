@@ -1,0 +1,42 @@
+{
+  // 仓库级敏感信息扫描配置（git-sensitive-guard 的 pre-push 与 audit 共用）。
+  // 原则：只放行“仓库敏感信息体检”中人工确认为误报的条目；
+  // 同时把内部项目代号登记为拦截关键词，防止再次混入。
+
+  "allow": {
+    "path_globs": [
+      // 压缩产物：正则/表达式片段会被误判为盘符路径（如 t:_C$/）
+      "src/UAssetExporter/Resources/GraphViewer/app.js",
+      // 本文件自身包含内部代号关键词（自引用），不参与扫描
+      ".sensitive-guard.json"
+    ],
+    "line_regex": [
+      // 标准 UE 引擎安装路径（非内部信息）
+      "UE_5\\.6",
+      // 测试用假路径：C:\base.uasset / C:\mine.uasset
+      "(base|mine)\\.uasset",
+      // 测试用假路径：C# 字符串 "C:\\X\\uassetexporter.exe"
+      "uassetexporter\\.exe",
+      // 前端代码变量名 token（不是密钥）
+      "var token = tokens\\[i\\]",
+      // 版本门常量名（高熵误报）
+      "Ue5ReleaseTextFormatArgumentData64bitSupport",
+      // 环境变量名（高熵误报）
+      "UASSET_EXPORTER_DISABLE_GUI",
+      // 测试桩：假卡号 / 假 hash 字符串
+      "1111222233334444",
+      "__CustomProperty_X_1837193B4193504B9C83B6B241907C3C"
+    ],
+    "value_regex": []
+  },
+
+  "paths": {
+    // 内部项目代号出现在路径里即拦截
+    "blocked_segments": ["LX77"]
+  },
+
+  "internal": {
+    // 内部项目代号/关键词出现在文本里即拦截
+    "keywords": ["LX77"]
+  }
+}
