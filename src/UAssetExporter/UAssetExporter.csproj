@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <!-- 版本号唯一来源：发布 zip 命名（publish.bat）、程序集元数据与文件版本都取此值。发版前改这里。 -->
-    <Version>1.0.0</Version>
+    <Version>2.0.0</Version>
     <!-- CA1416: 本工具是 Windows 专用的 Tortoise diff viewer（注册表/MessageBox），
          跨平台导出路径不受影响，无需逐调用点标注 SupportedOSPlatform。 -->
     <NoWarn>$(NoWarn);CA1416</NoWarn>
