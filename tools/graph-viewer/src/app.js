@@ -26,7 +26,9 @@
   var SEM_CHUNK = 200;
   var STRUCT_SNAP_ROW_CAP = 480;
   var MODE_KEY = 'uasset.diffMode';
+  var REAL_KEY = 'uasset.graphOnlyReal';
   var MODE_LABELS = { concise: '精简模式', full: '完整模式' };
+  var NOISE_LABELS = { positionOnly: '位置', nameOnly: '显示名', pinMetadataOnly: '引脚元数据', titleOnly: '标题' };
   var SEM_KINDS = ['all', 'changed', 'added', 'removed', 'binary', 'ignored'];
   var SEM_VIEW_LABELS = { struct: '结构化双栏', flat: '平铺两栏' };
 
@@ -89,16 +91,32 @@
   function entryChanged(entry) {
     if (!entry) return false;
     return !!(entry.changes.added || entry.changes.removed || entry.changes.moved ||
-      entry.changes.propertyChanged || entry.changes.pinChanged || entry.changes.linkChanged);
+      entry.changes.propertyChanged || entry.changes.pinChanged || entry.changes.linkChanged ||
+      entry.changes.nameChanged || entry.changes.metadataChanged);
   }
   function entryNodeLevelChanged(entry) {
-    return !!(entry.changes.added || entry.changes.removed || entry.changes.moved || entry.changes.propertyChanged);
+    return !!(entry.changes.added || entry.changes.removed || entry.changes.moved ||
+      entry.changes.propertyChanged || entry.changes.nameChanged || entry.changes.metadataChanged);
   }
   function primaryStatus(entry) {
     if (entry.kind === 'added' || entry.changes.added) return 'added';
     if (entry.kind === 'removed' || entry.changes.removed) return 'removed';
     for (var i = 2; i < FLAGS.length; i++) if (entry.changes[FLAGS[i]]) return FLAGS[i];
+    if (entry.changes.nameChanged) return 'propertyChanged';
+    if (entry.changes.metadataChanged) return 'pinChanged';
     return 'unchanged';
+  }
+  /** 噪声原因文案（positionOnly / nameOnly / pinMetadataOnly / titleOnly）。 */
+  function noiseLabel(entry) {
+    return asArr(entry && entry.noiseReasons).map(function (reason) {
+      return NOISE_LABELS[reason] || reason;
+    }).join(' / ');
+  }
+  /** 有效真实改动：默认过滤下 noise-only 项按“未变更”处理。 */
+  function effectiveChanged(entry) {
+    if (!entry) return false;
+    if (state.onlyReal && entry.noise) return false;
+    return entryChanged(entry);
   }
   function statusIcon(status) {
     return { added: '+', removed: '−', moved: '↔', propertyChanged: '≡', pinChanged: '⌥', linkChanged: '⇄' }[status] || '·';
@@ -203,8 +221,8 @@
       'overviewSemantic', 'overviewGraph',
       'diffModeToggle', 'semInput', 'semSearch', 'semChips', 'semNote', 'semModeNote', 'semDlHead', 'semList', 'hideBinary',
       'semViewToggle', 'semOnlyChanged', 'semStructWrap', 'semStructList', 'semFlatWrap',
-      'graphSelect2', 'filter2', 'hideUnchanged2', 'search2', 'blindspot2', 'listHead', 'listScroll', 'detail2',
-      'graphSelect3', 'modeToggle', 'onlyChanged3', 'prevChange', 'nextChange', 'changeIdx',
+      'graphSelect2', 'filter2', 'hideUnchanged2', 'search2', 'blindspot2', 'realOnly2', 'realNote2', 'listHead', 'listScroll', 'detail2',
+      'graphSelect3', 'modeToggle', 'onlyChanged3', 'realOnly3', 'realNote3', 'prevChange', 'nextChange', 'changeIdx',
       'focusChanges', 'fitView', 'zoomOut', 'zoomIn', 'zoomLabel', 'search3', 'graphNote', 'toggleDetail3',
       'graphBody', 'graphStage', 'detail3', 'legend3',
       'engineInfo', 'footerMatch', 'footerWarn', 'bootError', 'toast'
@@ -246,6 +264,7 @@
       state.report = report;
       state.semantic = report.semantic || null;
       state.diffMode = resolveInitialDiffMode(report);
+      try { state.onlyReal = localStorage.getItem(REAL_KEY) !== '0'; } catch (err) { state.onlyReal = true; }
       cacheEls();
       state.diff = DIFF.diffAssets(documentOf(report.base), documentOf(report.mine), { label: reportLabel() });
       var deepTab = applyDeepLink();
@@ -575,6 +594,8 @@
     card.appendChild(el('div', 'card-sub',
       '基准 ' + s.nodesBase + ' 节点 → 对比 ' + s.nodesMine + ' 节点 · ' +
       s.graphsMatched + ' 图匹配 / +' + s.graphsAdded + ' / −' + s.graphsRemoved));
+    var noiseSummary = graphNoiseSummary();
+    card.appendChild(el('div', 'card-sub', '真实改动 ' + noiseSummary.meaningful + ' / 噪声 ' + noiseSummary.noise));
     var grid = el('div', 'num-grid');
     [
       ['节点新增', s.nodesAdded, 'added'],
@@ -663,6 +684,33 @@
 
   function storeMode(mode) {
     try { window.localStorage.setItem(MODE_KEY, mode); } catch (err) { /* file:// 或隐私模式可能禁用 */ }
+  }
+
+  /* ---------------- 只看真实改动（图噪声过滤，localStorage 记忆） ---------------- */
+
+  function setOnlyReal(value) {
+    state.onlyReal = !!value;
+    try { window.localStorage.setItem(REAL_KEY, state.onlyReal ? '1' : '0'); } catch (err) { /* 忽略 */ }
+    if (state.tab === 'level2') renderLevel2();
+    else if (state.tab === 'level3') { state.l3.view = null; renderLevel3(); }
+  }
+
+  /** 图 diff 的「真实 / 噪声」汇总：优先消费报告 graphSummary，旧报告降级为前端自算。 */
+  function graphNoiseSummary() {
+    var gs = state.report && state.report.graphSummary;
+    var noise = gs && gs.noise;
+    if (noise) {
+      return {
+        meaningful: num(gs.meaningfulTotal),
+        noise: num(noise.positionOnly) + num(noise.nameOnly) + num(noise.pinMetadataOnly)
+      };
+    }
+    var s = state.diff.stats;
+    var n = s.noise || {};
+    var noiseTotal = num(n.positionOnly) + num(n.nameOnly) + num(n.pinMetadataOnly);
+    var raw = s.graphsAdded + s.graphsRemoved + s.nodesAdded + s.nodesRemoved + s.nodesChanged +
+      s.pinsAdded + s.pinsRemoved + s.pinsChanged + s.linksAdded + s.linksRemoved;
+    return { meaningful: Math.max(0, raw - noiseTotal), noise: noiseTotal };
   }
 
   /** 初始模式优先级：localStorage（用户上次选择）→ 报告内嵌 mode（--diff-mode）→ 精简。 */
@@ -1785,6 +1833,7 @@
 
   function renderLevel2() {
     var diff = state.diff;
+    if (els.realOnly2) els.realOnly2.checked = state.onlyReal;
     if (!diff.graphs.length) {
       renderLevel2Empty();
       renderDetail2();
@@ -1820,11 +1869,12 @@
   }
 
   function list2Visible(entry, query) {
-    if (!entryNodeLevelChanged(entry)) return false;
+    if (!entryNodeLevelChanged(entry) && !(entry.noise && !state.onlyReal)) return false;
     if (state.l2.filter === 'added' && entry.kind !== 'added') return false;
     if (state.l2.filter === 'removed' && entry.kind !== 'removed') return false;
     if (state.l2.filter === 'changed' &&
-      !(entry.kind === 'matched' && (entry.changes.moved || entry.changes.propertyChanged))) return false;
+      !(entry.kind === 'matched' && (entry.changes.moved || entry.changes.propertyChanged ||
+        entry.changes.nameChanged || entry.changes.metadataChanged))) return false;
     if (!query) return true;
     var nodes = [entry.base, entry.mine];
     for (var i = 0; i < nodes.length; i++) {
@@ -1842,14 +1892,15 @@
     var container = els.listScroll;
     clear(container);
     var query = norm(state.l2.query);
-    var visibleCount = 0, hiddenUnchanged = 0;
+    var visibleCount = 0, hiddenUnchanged = 0, noiseInScope = 0;
     var graphs = state.l2.graph === 'all' ? diff.graphs : [diff.graphs[Number(state.l2.graph)]].filter(Boolean);
     var totalNodeLevel = diff.stats.nodesAdded + diff.stats.nodesRemoved + diff.stats.nodesMoved + diff.stats.nodesPropertyChanged;
 
-    if (totalNodeLevel === 0 && state.l2.graph === 'all' && !query && state.l2.hideUnchanged) {
+    if (totalNodeLevel === 0 && state.l2.graph === 'all' && !query && state.l2.hideUnchanged && state.onlyReal) {
       container.appendChild(buildEmptyState(
         '节点列表无差异（0 个节点级增删/移动/属性变化）',
         '未变更节点已隐藏 —— 这正是节点列表的边界：pin 默认值、连线目标等语义差异不在其中。' +
+        (diff.stats.nodesNoise ? '另有 ' + diff.stats.nodesNoise + ' 处噪声被折叠；' : '') +
         '可查看语义 diff 或 Node Graph。（基准 ' + diff.stats.nodesBase + ' 节点 / 对比 ' + diff.stats.nodesMine + ' 节点）'));
       updateListHead(0, diff.stats.nodesMatched);
       renderListNote(container, 0, diff.stats.nodesMatched);
@@ -1860,10 +1911,15 @@
       var gi = diff.graphs.indexOf(gd);
       var visible = [];
       gd.entries.all.forEach(function (entry) {
-        if (!entryNodeLevelChanged(entry)) { hiddenUnchanged++; return; }
-        if (state.l2.filter !== 'all' && state.l2.filter === 'added' && entry.kind !== 'added') return;
-        if (state.l2.filter !== 'all' && state.l2.filter === 'removed' && entry.kind !== 'removed') return;
-        if (state.l2.filter === 'changed' && !(entry.kind === 'matched' && (entry.changes.moved || entry.changes.propertyChanged))) return;
+        if (entry.noise) noiseInScope++;
+        var noiseVisible = entry.noise && !state.onlyReal;
+        if (state.onlyReal && entry.noise) return;
+        if (!entryNodeLevelChanged(entry) && !noiseVisible) { hiddenUnchanged++; return; }
+        if (state.l2.filter === 'added' && entry.kind !== 'added') return;
+        if (state.l2.filter === 'removed' && entry.kind !== 'removed') return;
+        if (state.l2.filter === 'changed' &&
+          !(entry.kind === 'matched' && (entry.changes.moved || entry.changes.propertyChanged ||
+            entry.changes.nameChanged || entry.changes.metadataChanged))) return;
         if (query && !list2Visible(entry, query)) return;
         visible.push(entry);
       });
@@ -1901,6 +1957,9 @@
     if (visibleCount === 0) {
       container.appendChild(buildEmptyState('没有符合筛选条件的节点',
         state.l2.hideUnchanged ? '隐藏未变更节点后没有匹配项，可调整筛选或搜索条件。' : '请调整筛选条件。'));
+    }
+    if (els.realNote2) {
+      els.realNote2.textContent = noiseInScope && state.onlyReal ? '（已隐藏 ' + noiseInScope + ' 处噪声）' : '';
     }
     updateListHead(visibleCount, hiddenUnchanged);
     renderListNote(container, visibleCount, hiddenUnchanged);
@@ -1954,6 +2013,7 @@
     main.appendChild(meta);
     row.appendChild(main);
     row.appendChild(flagChips(entry, true));
+    if (asArr(entry.noiseReasons).length) row.appendChild(el('span', 'chip', '噪声：' + noiseLabel(entry)));
     row.addEventListener('click', function () {
       state.l2.selection = { graphIdx: gi, entryId: entry.id };
       renderList2();
@@ -2002,7 +2062,8 @@
       table.appendChild(tr);
     });
     wrap.appendChild(table);
-    wrap.appendChild(el('div', 'info-box', '点击左侧任意节点查看节点级明细；pin / 连线级差异请切换到 Node Graph。'));
+    wrap.appendChild(el('div', 'info-box', '点击左侧任意节点查看节点级明细；pin / 连线级差异请切换到 Node Graph。' +
+      '「只看真实改动」折叠位置/显示名/引脚元数据/标题噪声。'));
     return wrap;
   }
 
@@ -2018,6 +2079,9 @@
     container.appendChild(head);
     container.appendChild(el('div', 'detail-class', entryClass(entry)));
     container.appendChild(flagChips(entry, false));
+    if (asArr(entry.noiseReasons).length) {
+      container.appendChild(el('div', 'info-box', '噪声项（不参与真实改动）：' + noiseLabel(entry)));
+    }
 
     var kv = el('table', 'kv-table');
     addKv(kv, 'exportName', str((entry.mine || entry.base || {}).exportName));
@@ -2094,17 +2158,17 @@
       any = true;
       wrap.appendChild(pinLine('删除', pin + '', pin));
     });
-    pins.changed.forEach(function (change) {
+    pins.changed.concat(pins.metadata || []).forEach(function (change) {
       any = true;
       var line = el('div', 'pin-line');
-      line.appendChild(el('span', 'dir', '变更'));
+      line.appendChild(el('span', 'dir', change.displayOnly ? '显示' : '变更'));
       line.appendChild(el('span', 'pname', change.pin.displayName || change.pin.name));
       line.appendChild(el('span', 'ptype', change.pin.category + (change.pin.subCategory && change.pin.subCategory !== 'None' ? '/' + change.pin.subCategory : '')));
       wrap.appendChild(line);
       var table = el('table', 'mini-table');
       change.changes.forEach(function (d) {
         var tr = el('tr');
-        tr.appendChild(el('td', 'key', d.field + (d.heuristic ? '（启发式）' : '')));
+        tr.appendChild(el('td', 'key', d.field + (change.displayOnly ? '（显示元数据）' : '')));
         tr.appendChild(el('td', 'val', d.base === undefined ? '∅' : fmtValue(d.base)));
         tr.appendChild(el('td', 'val mine', d.mine === undefined ? '∅' : fmtValue(d.mine)));
         table.appendChild(tr);
@@ -2191,7 +2255,7 @@
       var entry = entriesByGuid.get(norm(node.nodeGuid)) || null;
       var pos = nodePos(node);
       var size = computeNodeSize(node);
-      var changed = entry ? entryChanged(entry) : false;
+      var changed = effectiveChanged(entry);
       var hidden = !!(state.l3.onlyChanged && entry && !changed);
       var layout = {
         node: node, entry: entry, x: pos.x, y: pos.y,
@@ -2261,6 +2325,7 @@
   }
   function nodeStatus(entry) {
     if (!entry) return 'unchanged';
+    if (state.onlyReal && entry.noise) return 'unchanged';
     return primaryStatus(entry);
   }
   function computeFocusSet(graphDiff, side, selectedEntry) {
@@ -2808,6 +2873,7 @@
     if (els.graphSelect3) els.graphSelect3.value = String(state.l3.graph);
     applyModeButtons();
     if (els.onlyChanged3) els.onlyChanged3.checked = state.l3.onlyChanged;
+    if (els.realOnly3) els.realOnly3.checked = state.onlyReal;
     if (els.detail3) els.detail3.classList.toggle('collapsed', !state.l3.detailOpen);
     if (els.toggleDetail3) {
       els.toggleDetail3.classList.toggle('active', state.l3.detailOpen);
@@ -2830,7 +2896,11 @@
       renderDetail3();
       return;
     }
-    state.l3.changeList = graph.entries.all.filter(entryChanged);
+    var noiseCount = graph.entries.all.filter(function (entry) { return entry.noise; }).length;
+    if (els.realNote3) {
+      els.realNote3.textContent = noiseCount && state.onlyReal ? '（已隐藏 ' + noiseCount + ' 处噪声）' : '';
+    }
+    state.l3.changeList = graph.entries.all.filter(effectiveChanged);
     if (state.l3.changeIdx < 0 && state.l3.selection) {
       state.l3.changeIdx = state.l3.changeList.indexOf(selectedEntry3());
     }
@@ -2908,7 +2978,7 @@
         '节点按 NodePosX/NodePosY 布局；pin 与贝塞尔连线来自序列化 endpoint。' +
         '点击任意节点查看 pin / 连线 / 属性变更明细。'));
       wrap.appendChild(el('div', 'info-box',
-        '工具栏：并排 / 叠加 · 只看变更 · 聚焦变更(F) · 看全图(0) · 上一处/下一处([ ]) · 节点搜索(/) · 缩放(+/-)。'));
+        '工具栏：并排 / 叠加 · 只看变更 · 只看真实改动 · 聚焦变更(F) · 看全图(0) · 上一处/下一处([ ]) · 节点搜索(/) · 缩放(+/-)。'));
       var gd = state.diff.graphs[state.l3.graph];
       if (gd) {
         var s = gd.stats;
@@ -3080,6 +3150,11 @@
         renderSemantic();
       });
     }
+    // 只看真实改动（Node Graph 与节点列表共用，localStorage 记忆）
+    [els.realOnly2, els.realOnly3].forEach(function (box) {
+      if (!box) return;
+      box.addEventListener('change', function () { setOnlyReal(box.checked); });
+    });
     // 节点列表
     els.graphSelect2.addEventListener('change', function () {
       state.l2.graph = els.graphSelect2.value;

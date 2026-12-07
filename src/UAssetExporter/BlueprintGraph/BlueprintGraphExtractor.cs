@@ -35,6 +35,12 @@ internal sealed class NameResolver
 /// <summary>把 FPackageIndex 解析为稳定可读路径 / 类名（与 POC 口径一致）。</summary>
 internal sealed class AssetReferenceResolver
 {
+    /// <summary>
+    /// 解析失败时的稳定占位：不能输出裸 package index（跨版本重存会重编号，索引本身是噪声）。
+    /// 两侧都解析失败时输出同一占位，保证 diff 稳定（不产生伪 propertyChanged）。
+    /// </summary>
+    public const string UnresolvedPlaceholder = "<unresolved>";
+
     private readonly UAsset _asset;
 
     public AssetReferenceResolver(UAsset asset)
@@ -74,7 +80,7 @@ internal sealed class AssetReferenceResolver
             if (index.IsImport())
             {
                 var import = index.ToImport(_asset);
-                if (import == null) return "<unresolved_import:" + packageIndex.ToString(CultureInfo.InvariantCulture) + ">";
+                if (import == null) return UnresolvedPlaceholder;
                 var parts = new List<string> { import.ObjectName.ToString() };
                 var current = import.OuterIndex;
                 int guard = 0;
@@ -94,7 +100,7 @@ internal sealed class AssetReferenceResolver
             if (index.IsExport())
             {
                 var export = index.ToExport(_asset);
-                if (export == null) return "<unresolved_export:" + packageIndex.ToString(CultureInfo.InvariantCulture) + ">";
+                if (export == null) return UnresolvedPlaceholder;
                 var parts = new List<string> { export.ObjectName.ToString() };
                 var current = export.OuterIndex;
                 int guard = 0;
@@ -113,7 +119,7 @@ internal sealed class AssetReferenceResolver
         }
         catch (Exception)
         {
-            return "<unresolved:" + packageIndex.ToString(CultureInfo.InvariantCulture) + ">";
+            return UnresolvedPlaceholder;
         }
 
         return string.Empty;
@@ -649,17 +655,21 @@ internal sealed class GraphExtractorCore
         return string.Empty;
     }
 
-    /// <summary>把对象引用的 package index 解析为稳定可读路径（动画图节点的属性 diff 用）。</summary>
+    /// <summary>
+    /// 把对象引用的 package index 解析为稳定可读路径（所有图节点的属性 diff 共用）。
+    /// 解析失败返回稳定占位 <see cref="AssetReferenceResolver.UnresolvedPlaceholder"/>，绝不回退裸索引。
+    /// </summary>
     private string? ResolveObjectPathByIndex(int packageIndex)
     {
         if (packageIndex == 0) return string.Empty;
         try
         {
-            return _references.ResolvePath(packageIndex);
+            string path = _references.ResolvePath(packageIndex);
+            return string.IsNullOrEmpty(path) ? AssetReferenceResolver.UnresolvedPlaceholder : path;
         }
         catch (Exception)
         {
-            return string.Empty;
+            return AssetReferenceResolver.UnresolvedPlaceholder;
         }
     }
 
@@ -771,11 +781,10 @@ internal sealed class GraphExtractorCore
             return null;
         }
 
-        // 动画图节点的 tagged properties 里有大量对象引用（Sequence/BlendSpace/BoundGraph/...）。
-        // 跨版本重新保存会重编号导入/导出表，原始 package index 会产生大面积伪差异，
-        // 因此动画图节点统一解析为稳定可读路径；蓝图图保持原口径（不动既有契约/测试基线）。
-        bool resolveObjectReferences = IsAnimationGraphClass(graphClassName);
-        Func<int, string?>? objectResolver = resolveObjectReferences ? ResolveObjectPathByIndex : null;
+        // 所有图节点的 tagged properties 里都有对象引用（FunctionReference/EventReference/Enum/
+        // MacroGraphReference/TargetType/...）。跨版本重新保存会重编号导入/导出表，原始 package index
+        // 会产生大面积伪差异，因此统一解析为稳定可读路径；解析失败输出稳定占位而不是裸 index。
+        Func<int, string?>? objectResolver = ResolveObjectPathByIndex;
         Dictionary<string, object?> properties = FlattenProperties(info.NormalExport.Data, objectResolver);
         string nodeGuid = ReadGuidProperty(properties, "NodeGuid");
         var node = new GraphNode
@@ -836,10 +845,11 @@ internal sealed class GraphExtractorCore
         // 动画图节点过滤「不可见 + 未连线 + 无默认值」的编辑器占位 pin：
         // 这类 pin（典型如 K2Node_PromotableOperator.ErrorTolerance）在不同保存环境里会被重建并换 GUID，
         // 造成纯序列化伪差异；可见/已连线/带默认值的 pin 语义不受影响，蓝图图保持原口径。
+        bool isAnimationGraph = IsAnimationGraphClass(graphClassName);
         var keptPins = new List<PinData>(decoded.Pins.Count);
         foreach (PinData pin in decoded.Pins)
         {
-            if (resolveObjectReferences && IsNonSemanticHiddenPin(pin)) continue;
+            if (isAnimationGraph && IsNonSemanticHiddenPin(pin)) continue;
             keptPins.Add(pin);
             node.Pins.Add(ConvertPin(pin));
         }

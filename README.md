@@ -21,6 +21,13 @@
   档 3 节点/pin/连线拓扑 diff；ABP 的 AnimationGraph / AnimationStateMachineGraph / AnimationStateGraph /
   AnimationTransitionGraph 已在覆盖范围内（ABP_10001 实测 60 图 / 277 节点 / 450 条连线）；离线静态解析 Extras，
   无需 UE 编辑器；详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
+- **蓝图 diff 噪声治理（R1）**：图 diff 不再被 UE 序列化机制淹没——节点属性里的对象引用
+  （`MemberParent` / `MacroGraphReference.*` / `Enum` 等）统一解析为稳定路径；`ExportName` 降级为 display-only；
+  引脚按「语义字段 vs 显示元数据」分离并做值归一化（`""`/`None`、数值文本）；连线按**匹配后的逻辑身份**比较
+  （GUID 漂移不再产生假增删）；`CustomPinProperties` 按集合比较（重排不算差异）。纯噪声不再计入变更
+  （不影响 `HasChanges`/退出码），HTML 报告与 Node Graph/节点列表默认「只看真实改动」，并按
+  `positionOnly / nameOnly / pinMetadataOnly` 分类计数。真实项目语料 23 对可图 diff 资产实测：噪声事实 **58 → 0**、
+  纯噪声报告 **5 → 0**，63 条真实改动全部保留。
 - **ABP 动画状态机语义 diff**：导出树新增 `StateMachines` 语义节（状态机名 / EntryState / 状态 / 过渡 from→to /
   过渡规则图节点 / 状态绑定动画节点 / 位置 / ErrorMsg），默认精简模式即可看到状态机与过渡连线的真实变化，
   不再只有 `AnimBlueprintExtension_StateMachine.RawSerialHash`。
@@ -91,6 +98,11 @@
 动画蓝图（ABP）的 AnimationGraph、AnimationStateGraph、AnimationStateMachineGraph、AnimationTransitionGraph
 以及 `AnimGraphNode_*` / `AnimStateNode` / `AnimStateTransitionNode` 等节点也在覆盖范围内，状态机与过渡连线变化
 会同时出现在语义 diff（`StateMachines` 节）和 Node Graph 视图；ABP_10001 实测 60 图 / 277 节点 / 529 pins / 450 条有向连线。
+
+图 diff 默认消除 UE 序列化噪声（R1）：节点对象引用解析为稳定路径、`ExportName` 仅展示、引脚语义字段与显示元数据分离、
+连线按匹配后逻辑身份比较；节点列表与 Node Graph 默认「只看真实改动」，噪声项折叠并显示「已隐藏 N 处噪声」，
+概览卡片显示「真实改动 Y / 噪声 Z」。纯噪声（仅内部命名/引脚显示元数据变化）在图 diff 层面不计入
+`HasChanges`，因此也不影响依赖图 diff 的退出码（语义 diff 仍按原口径判定）。
 详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
 
 ![概览：语义与图差异 dashboard](docs/images/blueprint-graph-diff-overview.png)
@@ -314,8 +326,9 @@ UAssetExporter diff --base=ABP_old.uasset --mine=ABP_new.uasset --format=html --
 # Debug 编译
 dotnet build src/UAssetExporter/UAssetExporter.csproj
 
-# 运行测试（xUnit，195 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
-# 蓝图图提取/图 diff/HTML 报告、ABP 动画状态机、CR 安全解析等价性、精简/完整模式、
+# 运行测试（xUnit，223 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
+# 蓝图图提取/图 diff/HTML 报告、图 diff 噪声分类（引用解析/ExportName/GUID 漂移/值归一化）、
+# ABP 动画状态机、CR 安全解析等价性、精简/完整模式、
 # 结构化双栏/快照 presentation/平铺两栏兼容、SearchableNamesMap 容错、InstancedStruct 解码等）
 dotnet test tests/UAssetExporter.Tests/UAssetExporter.Tests.csproj
 
@@ -328,7 +341,7 @@ publish.bat
 
 `publish.bat` 会执行自包含 Release 编译，并把**产物、README、`注册TortoiseDiff.bat`（双击注册脚本）**
 一起打包为 `publish/UAssetExporter-v<版本号>.zip`；版本号取自 `UAssetExporter.csproj` 的 `<Version>`
-（当前为 `2.0.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
+（当前为 `2.1.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
 以后每次发布都会自动包含该注册脚本。
 
 测试语料在 `tests/fixtures/`（UE 模板演示资产，来源见 `tests/README.md`）；全量冒烟脚本见
@@ -355,8 +368,11 @@ publish.bat
   `OtherExports` 与图 diff 承担。状态机连线变化依赖节点 Extras 解码，非编辑器来源/严重损坏的资产可能降级为 warning。
 - **蓝图 node graph diff**：仅支持**编辑器保存**的 loose `.uasset`（cooked/发布包图数据被剥离）；
   实测 UE 5.6.1；`--ignore*` 忽略规则只作用于语义 diff、不影响图 diff；节点标题为启发式展示，
-  不参与差异判定；超大蓝图（上千节点）渲染性能有限。**大图可读性**：Node Graph 默认聚焦变更包围盒，
-  可 `F` 聚焦变更、`[`/`]` 上一处/下一处、滚轮缩放/拖拽，或 `0` 看全图。
+  不参与差异判定（对象引用解析后常见节点标题已可读）；超大蓝图（上千节点）渲染性能有限。**大图可读性**：
+  Node Graph 默认聚焦变更包围盒，可 `F` 聚焦变更、`[`/`]` 上一处/下一处、滚轮缩放/拖拽，或 `0` 看全图。
+  **噪声口径**：纯噪声变化（仅 `ExportName` 漂移 / 仅引脚显示元数据 / 仅位置移动）不计入 `HasChanges`，
+  但会出现在 `graphSummary.noise` 计数中；仅位置变化的节点仍会计入 `nodesPositionChanged`，
+  报告默认「只看真实改动」时会被折叠。
 - **HTML 报告体积 / 耗时**：动画蓝图报告内嵌全部图数据（含动画节点属性）与结构化前端资源，ABP_10001 约
   1.17 MB、CR_10001 约 503 KB（相对上一版 +4.7% / +13.5%，其中快照数据仅 +0.3% / +2.2%）；
   单文件仍可 `file://` 直接打开。HTML/`--tortoise` 模式会为图提取再加载一次两侧资产（语义导出 + 图提取各一次），
@@ -392,7 +408,7 @@ src/UAssetExporter/
 ├── Parsing/                   # 统一加载入口 + 两阶段安全解析（逐导出一致性顺序、内存预算、fail-closed）
 │                              #   + SearchableNamesTolerantAsset（UAssetAPI SearchableNamesMap 缺陷容错）
 ├── Presentation/              # S1 结构化快照（被改动对象完整子树 → gzip+base64，供「展开完整对象」）
-├── BlueprintGraph/            # 蓝图/动画图数据静态解码（Extras/pin/连线）、图语义 diff、HTML 报告渲染
+├── BlueprintGraph/            # 蓝图/动画图数据静态解码（Extras/pin/连线）、图语义 diff、噪声治理（R1）、HTML 报告渲染
 ├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入；预算 ≤170KB）
 └── DiffToolFinder.cs / TortoiseDiffSetup.cs   # 外部 GUI diff 工具与 Tortoise 注册
 tools/graph-viewer/            # HTML 报告前端可读源码（app.js / structured.cjs / diff.js / styles / 模板）

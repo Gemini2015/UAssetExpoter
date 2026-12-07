@@ -8,8 +8,10 @@ namespace UAssetExporter.Tests;
 
 /// <summary>
 /// Round-2 图提取回归测试（IMPL-CONTRACT §6.1）：用 tests/fixtures 真实夹具驱动
-/// <see cref="BlueprintGraphExtractor.Extract"/>。基线期望值来自 T1 报告 §3.1/§3.2
-/// （本实现提取产物与 POC graph JSON 逐字节一致）。
+/// <see cref="BlueprintGraphExtractor.Extract"/>。基线期望值来自 T1 报告 §3.1/§3.2；
+/// R1 蓝图 diff 噪声治理起，所有图节点的对象引用统一解析为稳定路径，
+/// 相应字段值 / digest 口径随 R1 更新（见 PlayerExtraction_MatchesPinnedNormalizedJsonDigest 与
+/// PlayerFixture_ObjectReferences_ResolveToStablePaths_AndPairedFixtureHasNoReferenceDiff）。
 /// </summary>
 public class GraphExtractorTests
 {
@@ -93,9 +95,15 @@ public class GraphExtractorTests
     [Fact]
     public void PlayerExtraction_MatchesPinnedNormalizedJsonDigest()
     {
-        // T1 报告 §3.2：SerializeIndented(document) + 一个换行（按平台换行规范化）后与 POC
-        // out/BP_Player_10001_1.graph.json 逐字节一致，SHA256 固定。该断言锁定解码输出
-        // （字段顺序 / 全部字段值 / GUID 规范化 / warnings）不被无意改变。
+        // 归一化 JSON digest 锁定提取契约：SerializeIndented(document) + 一个换行（按平台换行
+        // 规范化）后的 SHA256 固定，任何字段顺序 / 字段值 / GUID 规范化 / warnings 的无意变化
+        // 都会被这条断言拦下。
+        //
+        // R1 蓝图 diff 噪声治理（对象引用解析）后 digest 变了：所有图节点的
+        // *Reference.MemberParent / MacroGraphReference.* 等对象引用由裸 package index（如 "-52"）
+        // 改为稳定路径（如 /Script/Engine.KismetMathLibrary，见下方引用解析测试），这是有意的
+        // 契约升级，不是回归；旧值 f50f339095047fa990f6f76617b827863c43f4aac4228f9b34502b0d6aefa015
+        // 对应 R1 之前的产物（与 POC out/BP_Player_10001_1.graph.json 逐字节一致）。
         GraphDocument document = GraphTestData.Extract(FixtureCatalog.Player1).Document;
 
         string json = GraphJson.SerializeIndented(document).Replace("\r\n", "\n", StringComparison.Ordinal);
@@ -103,8 +111,92 @@ public class GraphExtractorTests
         string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))
             .ToLowerInvariant();
 
-        Assert.Equal("f50f339095047fa990f6f76617b827863c43f4aac4228f9b34502b0d6aefa015", digest);
+        Assert.Equal("8b428e3b672effbbe78e82599dfb31c047a0abcd586445764a04545a267e96b2", digest);
     }
+
+    [Fact]
+    public void PlayerFixture_ObjectReferences_ResolveToStablePaths_AndPairedFixtureHasNoReferenceDiff()
+    {
+        // R1 §1：所有图节点的对象引用统一解析为稳定路径（不再输出裸 package index），
+        // 否则跨版本重存后导入/导出表重编号会产生大面积伪 propertyChanged。
+        GraphDocument baseDocument = GraphTestData.Extract(FixtureCatalog.Player1).Document;
+        GraphDocument mineDocument = GraphTestData.Extract(FixtureCatalog.Player2).Document;
+
+        List<(string NodeGuid, string Key, string Value)> baseReferences = CollectReferenceProperties(baseDocument);
+        List<(string NodeGuid, string Key, string Value)> mineReferences = CollectReferenceProperties(mineDocument);
+        Assert.True(baseReferences.Count >= 50, $"BP_Player_10001_1 应有大量对象引用属性，实际 {baseReferences.Count}");
+        Assert.Equal(baseReferences.Count, mineReferences.Count);
+
+        var bareIndexPattern = new Regex(@"^-\d+$", RegexOptions.CultureInvariant);
+        foreach ((string nodeGuid, string key, string value) in baseReferences)
+        {
+            Assert.False(
+                bareIndexPattern.IsMatch(value),
+                $"节点 {nodeGuid} 的 {key} 仍是裸 package index（{value}），跨版本重存会漂移");
+            Assert.StartsWith("/", value); // 稳定路径：/Script/... /Game/... /Engine/...
+            Assert.NotEqual("<unresolved>", value);
+        }
+
+        // 抽查已知解析结果：K2Node_CallFunction 的 MemberParent 应解析为脚本库路径。
+        Assert.Contains(
+            baseReferences,
+            reference => reference.Key == "FunctionReference.MemberParent"
+                         && reference.Value == "/Script/Engine.KismetMathLibrary");
+
+        // 宏图引用同样解析为稳定路径，并驱动 title 启发式（标题不再显示裸索引）。
+        GraphNode macroNode = baseDocument.Graphs
+            .SelectMany(graph => graph.Nodes)
+            .First(node => node.Properties.ContainsKey("MacroGraphReference.MacroGraph"));
+        Assert.StartsWith("/Engine/EditorBlueprintResources/StandardMacros", macroNode.Title, StringComparison.Ordinal);
+        Assert.All(
+            baseDocument.Graphs.SelectMany(graph => graph.Nodes).Select(node => node.Title),
+            title => Assert.DoesNotMatch(bareIndexPattern, title));
+
+        // 成对夹具：同一 nodeGuid 下引用字段值完全一致 → 该类属性不再产生伪差异。
+        var mineReferenceValues = mineReferences.ToDictionary(
+            reference => reference.NodeGuid + "\u0001" + reference.Key,
+            reference => reference.Value,
+            StringComparer.Ordinal);
+        foreach ((string nodeGuid, string key, string value) in baseReferences)
+        {
+            string lookupKey = nodeGuid + "\u0001" + key;
+            Assert.True(mineReferenceValues.TryGetValue(lookupKey, out string? mineValue), $"成对夹具缺少引用字段: {key}");
+            Assert.Equal(value, mineValue);
+        }
+
+        GraphDiffResult diff = GraphDiffEngine.Compare(baseDocument, mineDocument);
+        Assert.Equal(0, diff.Summary.NodesPropertyChanged);
+        Assert.False(diff.HasChanges);
+    }
+
+    /// <summary>收集节点 tagged properties 中的对象引用字段（*Reference.MemberParent / MacroGraphReference.* 等）。</summary>
+    private static List<(string NodeGuid, string Key, string Value)> CollectReferenceProperties(GraphDocument document)
+    {
+        var references = new List<(string NodeGuid, string Key, string Value)>();
+        foreach (GraphInfo graph in document.Graphs)
+        {
+            foreach (GraphNode node in graph.Nodes)
+            {
+                foreach ((string key, object? value) in node.Properties)
+                {
+                    if (value is not string text) continue;
+                    if (!ReferencePropertySuffixes.Any(suffix => key.EndsWith(suffix, StringComparison.Ordinal))) continue;
+                    references.Add((node.NodeGuid, key, text));
+                }
+            }
+        }
+
+        return references;
+    }
+
+    private static readonly string[] ReferencePropertySuffixes =
+    [
+        ".MemberParent",
+        ".MacroGraph",
+        ".GraphBlueprint",
+        ".DelegateOwnerClass",
+        ".TargetType",
+    ];
 
     [Fact]
     public void IdentityGuids_UseCanonicalLowercaseFormat()
@@ -220,7 +312,7 @@ internal static class GraphTestData
                ?? throw new InvalidOperationException("GraphDocument 序列化往返失败");
     }
 
-    /// <summary>断言冻结的 13 个 GraphDiffSummary 计数字段全为 0。</summary>
+    /// <summary>断言冻结的 13 个 GraphDiffSummary 计数字段全为 0，且 R1 三个噪声计数也为 0。</summary>
     public static void AssertSummaryEmpty(GraphDiffSummary summary)
     {
         Assert.Equal(0, summary.GraphsAdded);
@@ -236,6 +328,9 @@ internal static class GraphTestData
         Assert.Equal(0, summary.PinsChanged);
         Assert.Equal(0, summary.LinksAdded);
         Assert.Equal(0, summary.LinksRemoved);
+        Assert.Equal(0, summary.NoisePositionOnly);
+        Assert.Equal(0, summary.NoiseNameOnly);
+        Assert.Equal(0, summary.NoisePinMetadataOnly);
         Assert.Equal(0, summary.TotalChanges);
         Assert.False(summary.HasChanges);
     }

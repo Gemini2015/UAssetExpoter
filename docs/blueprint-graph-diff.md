@@ -20,8 +20,32 @@
 |---|---|
 | 概览 | 语义差异与图差异摘要、分类计数、当前「精简/完整」模式与隐藏条数、前 10 条变更直达、图 diff 每图计数 |
 | 语义 diff | **默认结构化双栏**：左 base / 右 mine 同构结构化树逐行对齐（section → 对象/图/节点 → 属性 → 列表项/值），缩进/折叠、`+` 仅右 / `−` 仅左 / `~` 双侧值 + 词级高亮、派生折叠；实体头「展开完整对象」显示两侧完整结构化内容与未变上下文；顶部切换**精简 / 完整**，「平铺两栏」开关保留 v4 扁平行对照；支持搜索、类别过滤、复制路径、深链接 |
-| 节点列表 | 节点级增删/移动/属性变化（按函数图分组、过滤/搜索/明细、盲区提示） |
-| Node Graph | 节点 + pin + 连线并排/叠加 diff；6 类变更高亮、上一处/下一处、聚焦变更、搜索、pin/连线明细 |
+| 节点列表 | 节点级增删/移动/属性变化（按函数图分组、过滤/搜索/明细、盲区提示）；默认「只看真实改动」 |
+| Node Graph | 节点 + pin + 连线并排/叠加 diff；6 类变更高亮、上一处/下一处、聚焦变更、搜索、pin/连线明细；默认「只看真实改动」 |
+
+**图 diff 噪声治理（R1）**：UE 重新保存资产会重排导入/导出表、重建 pin/节点对象，产生大量"看起来变了但语义没变"的
+序列化噪声。图 diff 默认做以下归一化（噪声不再计入变更，也不影响退出码）：
+
+- **对象引用解析**：节点 tagged properties 里的对象引用（`FunctionReference.MemberParent`、`EventReference.MemberParent`、
+  `MacroGraphReference.*`、`Enum`、`DelegateOwnerClass`、`TargetType` 等）解析为稳定路径（如
+  `/Script/Engine.KismetMathLibrary`），不再输出会随存档重编号漂移的裸 package index（如 `-32`）；
+  未解析引用输出稳定占位 `<unresolved>`。
+- **`ExportName` display-only**：节点内部对象名（`K2Node_CallFunction_4` → `_7`）只用于展示/匹配兜底，不算属性变化，
+  差异归入 `noise.nameOnly` 计数。
+- **引脚语义/显示分离**：语义字段 = `name` / `direction` / `category` / `subCategory` / `containerType` /
+  `defaultValue` / `defaultObject`（其中 `category`/`subCategory` 来自 `UEdGraphPin.PinType`，pin 类型变化属真实改动）；
+  显示元数据 = `friendlyName` / `isHidden` / `isNotConnectable`，后者差异归入
+  `noise.pinMetadataOnly`。引脚值做归一化比较（`""` ↔ `None`、`0` ↔ `0.000000`、`1.0` ↔ `1`）。
+- **身份兜底**：节点仍优先按 `nodeGuid` 匹配；引脚按 `pinGuid` → `name+direction` 两趟匹配；连线用**匹配后的逻辑身份**
+  （节点配对 + 引脚配对）比较无向边，GUID 漂移不再产生假 `linksAdded/linksRemoved`。
+- **集合语义**：`CustomPinProperties` 等数组属性按集合（多重集）比较，元素重排不算差异，元素增删仍算真实变化。
+- **噪声计数**：`GraphDiffSummary` 增加 `NoisePositionOnly` / `NoiseNameOnly` / `NoisePinMetadataOnly`；
+  HTML payload 的 `graphSummary` 增加 `noise: { positionOnly, nameOnly, pinMetadataOnly, total }` 与
+  `meaningfulTotal = max(0, TotalChanges - positionOnly)`（position-only 节点计入 `nodesPositionChanged`，
+  另外两类本就不在 legacy 计数内，只减一次避免双重扣减）。
+
+真实项目语料实测（23 对可做图 diff 的蓝图/ABP 资产，修复前后同一批报告）：图 diff 变更事实 121 → 63，
+其中噪声 58 → 0（噪声占比 47.9% → 0%），"有变更但全是噪声"的报告 5 → 0，真实改动 63/63 保留。
 
 **精简 / 完整模式**：
 
@@ -100,6 +124,7 @@ UAssetExporter diff --base=old.uasset --mine=new.uasset --tortoise
 | 聚焦变更节点包围盒 | `F` |
 | 上一处 / 下一处变更 | `[` / `]`（按钮显示 `i/N`） |
 | 节点搜索 | `/`（Enter 定位） |
+| 只看真实改动（节点列表 / Node Graph，默认开启） | 工具栏开关；关闭后显示噪声项并标注原因；选择本地记忆 |
 | 清除选中 | `Esc` |
 | 语义 diff 搜索 / 类别过滤 / 复制路径 | 页面控件 |
 
@@ -122,12 +147,14 @@ Node Graph 默认**聚焦变更节点包围盒**（大图/有变更时），避�
    ABP 节点含 `AnimGraphNode_*` / `AnimStateNode` / `AnimStateTransitionNode`），
    从 `NormalExport.Extras` 静态解码每个节点的 `UEdGraphPin` 数组与 `LinkedTo` 拓扑
    （pin 身份 = `(nodeGuid, pinGuid)`），形成 `GraphDocument`；动画图同名图按外层节点名唯一化
-   （如 `Transition (AnimStateTransitionNode_3)`），动画节点对象引用解析为稳定路径；
+   （如 `Transition (AnimStateTransitionNode_3)`）；所有图节点的对象引用属性统一解析为稳定路径
+   （R1；此前仅动画图解引用），标题启发式会跳过裸索引等未解析值；
 4. **ABP 状态机语义**：`AnimGraph/AnimStateMachineExtractor` 由 StateMachineGraph / 状态与过渡节点 /
    过渡 Extras pin 连线还原 `StateMachines` 语义节（states + from→to + 规则图节点摘要 + 绑定动画节点），
    进入导出树后由既有 DiffEngine 自动参与语义 diff；
-5. **图语义 diff**：按 `nodeGuid` 匹配节点、`(nodeGuid,pinGuid)` 匹配 pin、无向逻辑边去重后比较连线，
-   输出 `GraphDiffSummary`；
+5. **图语义 diff**：按 `nodeGuid` 匹配节点、`pinGuid`→`name+direction` 匹配 pin；`ExportName` display-only，
+   引脚语义/显示字段分离并做值归一化，连线按匹配后逻辑身份比较无向边（R1 噪声治理），输出
+   `GraphDiffSummary`（含 `NoisePositionOnly/NoiseNameOnly/NoisePinMetadataOnly` 噪声计数）；
 6. **结构化双栏**：前端从 `semantic.changes[]` 的 path 层级现场构建结构化树（S0，0 新增 payload：
    实体/属性/值层级、逐行对齐、折叠/派生折叠/友好值）；服务端 `Presentation/SnapshotBundleBuilder` 对
    被 diff 触及的对象生成完整结构化快照（marked JSON tree，变更叶子 `["@",left,right,rawRef]`），
@@ -153,7 +180,12 @@ ABP 0.8ms / CR 5.5ms）；报告体积 ABP 约 1.17MB（含全部动画节点图
   包内缺失 CustomVersion 条目时按“现代布局假设 + warning”解析（fail-open），关键布局不可识别时失败并告警；
 - `--ignore/--ignore-file/--ignore-payloads` **只作用于语义 diff**，不改变图 diff；
 - 非蓝图资产：报告正常生成，图视图显示降级提示；语义 diff 完整可用；
-- 节点标题为启发式（如函数/变量 member name），仅用于展示，不参与差异判定；
+- 节点标题为启发式（如函数/变量 member name），仅用于展示，不参与差异判定；R1 对象引用解析后
+  常见节点（CallFunction / MacroInstance 等）标题已可读，未解析引用会退化为 `ExportName`；
+- **噪声口径**：仅 `ExportName` 漂移、仅引脚显示元数据变化属于纯噪声，不计入 `HasChanges`（CLI 退出码为 0），
+  但仍出现在 `graphSummary.noise` 计数中；仅节点位置变化会计入 `nodesPositionChanged`（`meaningfulTotal`
+  会扣除 positionOnly），报告默认「只看真实改动」时折叠显示；节点身份仍以 `nodeGuid` 为主，
+  GUID 发生变化（而非引脚/连线 GUID）的节点仍按新增/删除处理；
 - 大图可读性：Node Graph 默认聚焦变更包围盒，可 `F`/`[` `]`/缩放/搜索；超大蓝图（上千节点）渲染性能有限；
 - 同名动画图（35 个 `Transition`）显示为 `Transition (AnimStateTransitionNode_N)`（稳定、可读，但与编辑器内图名不同）；
 - **结构化双栏范围**：完整对象快照只对「被 diff 触及的对象」内嵌（单实体 ≤16KB；`AnimBlueprintExtension_*`

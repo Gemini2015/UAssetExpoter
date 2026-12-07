@@ -80,6 +80,14 @@ public class GraphHtmlReportTests
             Assert.Equal(0, graphSummary.GetProperty(field).GetInt32());
         }
 
+        // R1 噪声口径 payload：无差异版本对的三类噪声与 total 均为 0；meaningfulTotal 与 legacy 口径一致。
+        JsonElement noise = graphSummary.GetProperty("noise");
+        Assert.Equal(0, noise.GetProperty("positionOnly").GetInt32());
+        Assert.Equal(0, noise.GetProperty("nameOnly").GetInt32());
+        Assert.Equal(0, noise.GetProperty("pinMetadataOnly").GetInt32());
+        Assert.Equal(0, noise.GetProperty("total").GetInt32());
+        Assert.Equal(0, graphSummary.GetProperty("meaningfulTotal").GetInt32());
+
         // 语义 diff 摘要仍按 DiffEngine 原始口径（含 binary；不要与 counts 混用）断言。
         Assert.NotNull(report.Semantic);
         JsonElement semantic = root.GetProperty("semantic");
@@ -146,6 +154,12 @@ public class GraphHtmlReportTests
         Assert.Equal(554, payload.Base.Document.Graphs.Sum(graph => graph.Nodes.Sum(node => node.Pins.Count)));
         Assert.NotNull(payload.GraphSummary);
         Assert.False(payload.GraphSummary!.HasChanges);
+        Assert.NotNull(payload.GraphSummary.Noise);
+        Assert.Equal(0, payload.GraphSummary.Noise!.PositionOnly);
+        Assert.Equal(0, payload.GraphSummary.Noise.NameOnly);
+        Assert.Equal(0, payload.GraphSummary.Noise.PinMetadataOnly);
+        Assert.Equal(0, payload.GraphSummary.Noise.Total);
+        Assert.Equal(0, payload.GraphSummary.MeaningfulTotal);
         Assert.NotNull(payload.Semantic);
         Assert.NotNull(payload.Semantic!.Summary);
 
@@ -157,6 +171,62 @@ public class GraphHtmlReportTests
         Assert.Equal(160, payload.Semantic.MaxValueLength);
         Assert.Contains("\"nodeGuid\"", JsonSerializer.Serialize(payload.Base.Document,
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Render_GraphSummary_ExposesNoiseCountersAndMeaningfulTotalFormula()
+    {
+        // R1 payload 口径（task-10 §6 / lead 确认）：
+        //   graphSummary.noise.{positionOnly,nameOnly,pinMetadataOnly,total}
+        //   graphSummary.meaningfulTotal = max(0, TotalChanges - positionOnly)
+        // 只扣 positionOnly：nameOnly / pinMetadataOnly 对应节点本就不在 legacy 计数字段里，
+        // 不能再扣一次（否则双重扣减）。
+        var noisySummary = new GraphDiffSummary
+        {
+            NodesPositionChanged = 2,
+            NodesPropertyChanged = 1,
+            NoisePositionOnly = 2,
+            NoiseNameOnly = 3,
+            NoisePinMetadataOnly = 4,
+        };
+        int legacyTotal = noisySummary.TotalChanges;
+        Assert.Equal(3, legacyTotal);
+
+        using JsonDocument noisyDocument = ReportTestUtil.ParseEmbeddedJson(GraphHtmlReport.Render(
+            new GraphHtmlReportInput
+            {
+                GraphDiff = new GraphDiffResult { Summary = noisySummary },
+            }));
+        JsonElement noisyGraphSummary = noisyDocument.RootElement.GetProperty("graphSummary");
+        Assert.True(noisyGraphSummary.GetProperty("hasChanges").GetBoolean());
+        Assert.Equal(2, noisyGraphSummary.GetProperty("nodesPositionChanged").GetInt32());
+        Assert.Equal(1, noisyGraphSummary.GetProperty("nodesPropertyChanged").GetInt32());
+        Assert.Equal(
+            Math.Max(0, legacyTotal - noisySummary.NoisePositionOnly),
+            noisyGraphSummary.GetProperty("meaningfulTotal").GetInt32());
+        Assert.Equal(1, noisyGraphSummary.GetProperty("meaningfulTotal").GetInt32());
+
+        JsonElement noise = noisyGraphSummary.GetProperty("noise");
+        Assert.Equal(2, noise.GetProperty("positionOnly").GetInt32());
+        Assert.Equal(3, noise.GetProperty("nameOnly").GetInt32());
+        Assert.Equal(4, noise.GetProperty("pinMetadataOnly").GetInt32());
+        Assert.Equal(9, noise.GetProperty("total").GetInt32());
+
+        // 纯噪声（不落在任何 legacy 字段）时 hasChanges=false，meaningfulTotal 必须钳制为 0。
+        var noiseOnlySummary = new GraphDiffSummary
+        {
+            NoiseNameOnly = 3,
+            NoisePinMetadataOnly = 4,
+        };
+        using JsonDocument noiseOnlyDocument = ReportTestUtil.ParseEmbeddedJson(GraphHtmlReport.Render(
+            new GraphHtmlReportInput
+            {
+                GraphDiff = new GraphDiffResult { Summary = noiseOnlySummary },
+            }));
+        JsonElement noiseOnlyGraphSummary = noiseOnlyDocument.RootElement.GetProperty("graphSummary");
+        Assert.False(noiseOnlyGraphSummary.GetProperty("hasChanges").GetBoolean());
+        Assert.Equal(0, noiseOnlyGraphSummary.GetProperty("meaningfulTotal").GetInt32());
+        Assert.Equal(7, noiseOnlyGraphSummary.GetProperty("noise").GetProperty("total").GetInt32());
     }
 
     [Fact]
@@ -529,6 +599,18 @@ public class GraphHtmlReportTests
         public int PinsChanged { get; set; }
         public int LinksAdded { get; set; }
         public int LinksRemoved { get; set; }
+
+        // ---- R1 噪声口径（additive）----
+        public ReportGraphSummaryNoise? Noise { get; set; }
+        public int MeaningfulTotal { get; set; }
+    }
+
+    private sealed class ReportGraphSummaryNoise
+    {
+        public int PositionOnly { get; set; }
+        public int NameOnly { get; set; }
+        public int PinMetadataOnly { get; set; }
+        public int Total { get; set; }
     }
 
     private sealed class ReportSemantic

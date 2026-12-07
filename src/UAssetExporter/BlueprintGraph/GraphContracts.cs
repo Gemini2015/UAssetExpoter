@@ -194,6 +194,17 @@ public sealed class GraphDiffSummary
     public int LinksAdded { get; set; }
     public int LinksRemoved { get; set; }
 
+    // ---- R1 噪声口径（additive：不参与 HasChanges/TotalChanges，仅供展示层折算 meaningfulTotal）----
+
+    /// <summary>匹配节点仅位置不同（无 property/pin/连接差异）的节点数。</summary>
+    public int NoisePositionOnly { get; set; }
+
+    /// <summary>匹配节点仅 ExportName（显示-only）不同、其余完全一致的节点数。</summary>
+    public int NoiseNameOnly { get; set; }
+
+    /// <summary>匹配节点仅引脚显示元数据（friendlyName/isHidden/isNotConnectable）不同的节点数。</summary>
+    public int NoisePinMetadataOnly { get; set; }
+
     [JsonIgnore]
     public bool HasChanges =>
         GraphsAdded + GraphsRemoved + NodesAdded + NodesRemoved + NodesPositionChanged +

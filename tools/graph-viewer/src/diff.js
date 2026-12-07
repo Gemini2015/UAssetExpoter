@@ -106,16 +106,29 @@
     return pin && pin[field] === true;
   }
 
+  /** 引脚语义字段（参与 pinChanged 判定）。 */
+  var PIN_SEMANTIC = ['name', 'direction', 'category', 'subCategory', 'containerType', 'defaultValue', 'defaultObject'];
+  /** 引脚显示元数据（展示用；差异只计入 pinMetadataOnly 噪声）。 */
+  var PIN_METADATA = ['friendlyName', 'isHidden', 'isNotConnectable'];
+  var NUMERIC_TEXT = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/;
+
+  /** 引脚值归一化：""/"None" 等价；数值文本按数值归一（"0"/"0.000000"、"1.0"/"1" 等价）。 */
+  function normPinValue(value) {
+    var text = str(value).trim();
+    if (!text || text.toLowerCase() === 'none') return '';
+    if (NUMERIC_TEXT.test(text)) {
+      var number = Number(text);
+      if (Number.isFinite(number)) return String(number === 0 ? 0 : number);
+    }
+    return text;
+  }
+
   function pinFieldValue(pin, field) {
     if (!isObj(pin)) return undefined;
     if (field === 'isHidden' || field === 'isNotConnectable') return boolField(pin, field);
+    if (field === 'defaultValue' || field === 'defaultObject') return normPinValue(pin[field]);
     return str(pin[field]);
   }
-
-  var PIN_FIELDS = [
-    'name', 'friendlyName', 'direction', 'category', 'subCategory',
-    'containerType', 'defaultValue', 'defaultObject', 'isHidden', 'isNotConnectable'
-  ];
 
   var NODE_PROPERTY_IGNORE = { NodePosX: true, NodePosY: true };
 
@@ -282,21 +295,19 @@
       return summarizePin(basePins[idx], baseNode);
     });
     var changed = [];
+    var metadata = [];
     result.pairs.forEach(function (pair) {
       var bp = basePins[pair.baseIndex];
       var mp = minePins[pair.mineIndex];
       var changes = [];
-      PIN_FIELDS.forEach(function (field) {
-        var bv = pinFieldValue(bp, field);
-        var mv = pinFieldValue(mp, field);
-        if (valueKey(bv) !== valueKey(mv)) {
-          changes.push({
-            field: field,
-            base: bv,
-            mine: mv,
-            heuristic: field === 'friendlyName'
-          });
-        }
+      var displayChanges = [];
+      [PIN_SEMANTIC, PIN_METADATA].forEach(function (fields, isMetadata) {
+        fields.forEach(function (field) {
+          var bv = pinFieldValue(bp, field);
+          var mv = pinFieldValue(mp, field);
+          if (valueKey(bv) === valueKey(mv)) return;
+          (isMetadata ? displayChanges : changes).push({ field: field, base: bv, mine: mv });
+        });
       });
       if (changes.length) {
         changed.push({
@@ -306,12 +317,18 @@
           strategy: pair.strategy
         });
       }
+      if (displayChanges.length) {
+        metadata.push({ pin: summarizePin(mp, mineNode), changes: displayChanges, displayOnly: true });
+      }
     });
 
     return {
       added: added,
       removed: removed,
       changed: changed,
+      // 仅显示元数据差异：语义上不构成 pin 变化，归入噪声 pinMetadataOnly。
+      metadata: metadata,
+      metadataCount: metadata.length,
       pinCountBase: basePins.length,
       pinCountMine: minePins.length,
       strategies: result.strategyCounts
@@ -332,137 +349,102 @@
     return byGuid;
   }
 
-  function buildPinIndex(node) {
-    var byGuid = new Map();
-    var byName = new Map();
-    asArr(node && node.pins).forEach(function (pin, idx) {
-      var g = normGuid(pin && pin.pinGuid);
-      if (g && !byGuid.has(g)) byGuid.set(g, { pin: pin, index: idx });
-      var nm = str(pin && pin.name);
-      if (nm) {
-        var key = nm + '|' + str(pin.direction);
-        if (!byName.has(key)) byName.set(key, { pin: pin, index: idx });
-        if (!byName.has('*' + nm)) byName.set('*' + nm, { pin: pin, index: idx });
-      }
-    });
-    return { byGuid: byGuid, byName: byName };
+  function pinKeyOf(pin) {
+    var guid = normGuid(pin && pin.pinGuid);
+    return guid || (str(pin && pin.name) + '|' + str(pin && pin.direction));
   }
 
   /**
-   * 为某个条目（entry）建立“逻辑 endpoint”。
-   * 逻辑 id 规则：
-   *   节点：匹配对用 base 侧身份 `m:<guid|@baseIndex>`；新增 `a:<mine guid|@idx>`；删除 `r:<base guid|@idx>`
-   *   pin：匹配到的用 base 侧 identity（`p:`），mine 侧独有用 `x:`；缺失目标用 `missing:`
+   * 每侧节点的逻辑身份表：匹配对用 `m:<baseIndex>`，未匹配节点用侧内身份；
+   * pin 用 matchPins 配对结果 `p:<pairIndex>`，未匹配 pin 用 pin 身份 `x:`。
+   * 连线 key 由两侧逻辑身份构成，GUID 漂移（配对仍成功）不会改变 key，
+   * 避免把同一拓扑误报为 links added/removed。
    */
-  function makeLogicalMapper(side, ctx) {
-    return function (node, pinOrRef, isRef) {
-      var nodeGuid = normGuid(node && node.nodeGuid);
-      var nodeInfo = side === 'base'
-        ? ctx.baseNodeIndex.get(nodeGuid)
-        : ctx.mineNodeIndex.get(nodeGuid);
-      if (!nodeInfo) return null;
-      var entry = side === 'base' ? ctx.baseEntryByIndex.get(nodeInfo.index) : ctx.mineEntryByIndex.get(nodeInfo.index);
-      if (!entry) return null;
-
-      var nodeLogical;
-      if (entry.kind === 'matched') nodeLogical = entry.logicalNodeKey;
-      else if (entry.kind === 'added') nodeLogical = 'a:' + (nodeGuid || '@' + nodeInfo.index);
-      else nodeLogical = 'r:' + (nodeGuid || '@' + nodeInfo.index);
-
-      var pinLogical;
-      var pin = null;
-      if (!isRef) {
-        pin = pinOrRef;
+  function buildSideLogical(side, graph, ctx) {
+    var entriesByNode = side === 'base' ? ctx.baseEntryByNode : ctx.mineEntryByNode;
+    var result = new Map();
+    asArr(graph && graph.nodes).forEach(function (node, nodeIdx) {
+      var pins = asArr(node && node.pins);
+      var entry = entriesByNode.get(node) || null;
+      var nodeKey;
+      var pinKeys;
+      if (entry && entry.kind === 'matched') {
+        nodeKey = 'm:' + entry.baseIndex;
+        var pm = matchPins(asArr(entry.base && entry.base.pins), asArr(entry.mine && entry.mine.pins));
+        var pinned = new Map();
+        pm.pairs.forEach(function (pair, pairIdx) {
+          pinned.set(side === 'base' ? pair.baseIndex : pair.mineIndex, 'p:' + pairIdx);
+        });
+        pinKeys = pins.map(function (pin, pinIdx) {
+          return pinned.get(pinIdx) || ('x:' + pinKeyOf(pin));
+        });
       } else {
-        // link 引用：优先 pinGuid，其次 name
-        var pinIndex = buildPinIndex(node);
-        var found = null;
-        var refGuid = normGuid(pinOrRef && pinOrRef.pinGuid);
-        if (refGuid && pinIndex.byGuid.has(refGuid)) found = pinIndex.byGuid.get(refGuid).pin;
-        if (!found) {
-          var refName = str(pinOrRef && (pinOrRef.pinName || pinOrRef.name));
-          if (refName) {
-            var d = str(pinOrRef && pinOrRef.direction);
-            var hit = pinIndex.byName.get(refName + '|' + d) || pinIndex.byName.get('*' + refName);
-            if (hit) found = hit.pin;
-          }
-        }
-        pin = found;
+        nodeKey = entry ? entry.logicalNodeKey : ('x:' + nodeIdx);
+        pinKeys = pins.map(function (pin) { return 'x:' + pinKeyOf(pin); });
       }
+      var byGuid = new Map();
+      pins.forEach(function (pin, pinIdx) {
+        var guid = normGuid(pin && pin.pinGuid);
+        if (guid && !byGuid.has(guid)) byGuid.set(guid, pinIdx);
+      });
+      result.set(nodeIdx, { key: nodeKey, pins: pins, pinKeys: pinKeys, byGuid: byGuid, node: node });
+    });
+    return result;
+  }
 
-      if (pin) {
-        if (side === 'base') {
-          pinLogical = 'p:' + pinIdentity(pin);
-        } else if (entry.kind === 'matched') {
-          var mapped = ctx.minePinToBaseIdentity.get(nodeGuid + '|' + pinIdentity(pin));
-          pinLogical = mapped ? 'p:' + mapped : 'x:' + pinIdentity(pin);
-        } else {
-          pinLogical = 'x:' + pinIdentity(pin);
-        }
-      } else {
-        var refId = isRef ? normGuid(pinOrRef && pinOrRef.pinGuid) : '';
-        pinLogical = (side === 'base' ? 'missing-b:' : 'missing-m:') + (refId || '?');
-        if (isRef && !refId) {
-          pinLogical += '|' + str(pinOrRef && (pinOrRef.pinName || pinOrRef.name));
-        }
-      }
-
-      return {
-        key: nodeLogical + '::' + pinLogical,
-        nodeKey: nodeLogical,
-        nodeGuid: nodeGuid,
-        exportName: str(node && node.exportName),
-        pinGuid: pin ? normGuid(pin.pinGuid) : normGuid(isRef && pinOrRef && pinOrRef.pinGuid),
-        pinName: pin ? str(pin.name) : '',
-        pinDisplay: pin ? pinName(pin) : '(unresolved)',
-        direction: pin ? str(pin.direction) : str(isRef && pinOrRef && pinOrRef.direction),
-        resolved: !!pin,
-        node: node,
-        pin: pin
-      };
+  function logicalEndpoint(logical, pinIdx) {
+    var pin = logical.pins[pinIdx];
+    return {
+      nodeKey: logical.key,
+      nodeGuid: normGuid(logical.node && logical.node.nodeGuid),
+      exportName: str(logical.node && logical.node.exportName),
+      pinGuid: normGuid(pin && pin.pinGuid),
+      pinName: str(pin && pin.name),
+      pinDisplay: pinName(pin),
+      direction: str(pin && pin.direction),
+      resolved: !!pin,
+      node: logical.node,
+      pin: pin
     };
   }
 
   function collectEdges(graph, side, ctx) {
-    var mapEndpoint = makeLogicalMapper(side, ctx);
+    var logical = buildSideLogical(side, graph, ctx);
     var nodeIndex = side === 'base' ? ctx.baseNodeIndex : ctx.mineNodeIndex;
     var edges = [];
     var seen = Object.create(null);
     var dangling = 0;
-    var invalid = 0;
 
-    asArr(graph && graph.nodes).forEach(function (node) {
-      asArr(node && node.pins).forEach(function (pin) {
+    asArr(graph && graph.nodes).forEach(function (node, nodeIdx) {
+      var own = logical.get(nodeIdx);
+      asArr(node && node.pins).forEach(function (pin, pinIdx) {
         asArr(pin && pin.links).forEach(function (link) {
           var targetGuid = normGuid(link && link.nodeGuid);
           var targetInfo = targetGuid ? nodeIndex.get(targetGuid) : null;
-          var a = mapEndpoint(node, pin, false);
-          var b = targetInfo ? mapEndpoint(targetInfo.node, link, true) : null;
-          if (!a || !b) { dangling++; return; }
-          if (!a.direction && !b.direction) { invalid++; return; }
-          var key = a.key < b.key ? (a.key + '|' + b.key) : (b.key + '|' + a.key);
+          if (!targetInfo) { dangling++; return; }
+          var other = logical.get(targetInfo.index);
+          var refGuid = normGuid(link && link.pinGuid);
+          var refIdx = refGuid && other.byGuid.has(refGuid) ? other.byGuid.get(refGuid) : -1;
+          if (refIdx < 0) { dangling++; return; }
+          var aKey = own.key + '::' + own.pinKeys[pinIdx];
+          var bKey = other.key + '::' + other.pinKeys[refIdx];
+          var key = aKey < bKey ? (aKey + '|' + bKey) : (bKey + '|' + aKey);
           if (seen[key]) return;
           seen[key] = true;
 
+          var a = logicalEndpoint(own, pinIdx);
+          var b = logicalEndpoint(other, refIdx);
           var source = a;
           var target = b;
           if (a.direction === 'input') { source = b; target = a; }
           else if (!a.direction && b.direction === 'input') { source = a; target = b; }
 
-          edges.push({
-            key: key,
-            side: side,
-            status: side === 'base' ? 'removed' : 'added',
-            a: a,
-            b: b,
-            source: source,
-            target: target
-          });
+          edges.push({ key: key, side: side, status: side === 'base' ? 'removed' : 'added', a: a, b: b, source: source, target: target });
         });
       });
     });
 
-    return { edges: edges, dangling: dangling, invalid: invalid };
+    return { edges: edges, dangling: dangling, invalid: 0 };
   }
 
   function endpointDisplay(endpoint) {
@@ -559,8 +541,6 @@
       var mineNode = mineNodes[pair.mineIndex];
       var basePos = nodePosition(baseNode);
       var minePos = nodePosition(mineNode);
-      var baseGuid = normGuid(baseNode && baseNode.nodeGuid);
-      var mineGuid = normGuid(mineNode && mineNode.nodeGuid);
 
       var entry = {
         id: '',
@@ -571,28 +551,35 @@
         mineIndex: pair.mineIndex,
         base: baseNode,
         mine: mineNode,
-        baseLogicalKey: 'm:' + (baseGuid || '@' + pair.baseIndex),
-        logicalNodeKey: 'm:' + (baseGuid || '@' + pair.baseIndex),
+        // 逻辑身份使用匹配对（baseIndex），与 GUID 漂移解耦。
+        baseLogicalKey: 'm:' + pair.baseIndex,
+        logicalNodeKey: 'm:' + pair.baseIndex,
         position: {
           base: basePos,
           mine: minePos,
           delta: { dx: minePos.x - basePos.x, dy: minePos.y - basePos.y }
         },
-        changes: { added: false, removed: false, moved: false, propertyChanged: false, pinChanged: false, linkChanged: false },
+        changes: {
+          added: false, removed: false, moved: false, propertyChanged: false,
+          pinChanged: false, linkChanged: false, nameChanged: false, metadataChanged: false
+        },
         fieldDiffs: [],
+        nameDiff: null,
         propertyDiffs: (options && options.ignoreProperties)
           ? []
           : diffPropertyMaps(baseNode && baseNode.properties, mineNode && mineNode.properties),
         heuristicDiffs: [],
         pinDiffs: null,
         linkDiffs: { added: [], removed: [], unchangedCount: 0 },
+        noise: false,
+        noiseReasons: [],
         baseIncident: Object.create(null),
         mineIncident: Object.create(null)
       };
 
       entry.changes.moved = basePos.x !== minePos.x || basePos.y !== minePos.y;
 
-      // 类名 / exportName 变化
+      // 类名变化计入语义属性；exportName 仅展示/匹配用，变化记为噪声 nameOnly。
       if (str(baseNode && baseNode.className) !== str(mineNode && mineNode.className)) {
         entry.fieldDiffs.push({
           field: 'className',
@@ -601,11 +588,8 @@
         });
       }
       if (str(baseNode && baseNode.exportName) !== str(mineNode && mineNode.exportName)) {
-        entry.fieldDiffs.push({
-          field: 'exportName',
-          base: str(baseNode && baseNode.exportName),
-          mine: str(mineNode && mineNode.exportName)
-        });
+        entry.nameDiff = { base: str(baseNode.exportName), mine: str(mineNode.exportName) };
+        entry.changes.nameChanged = true;
       }
       if (str(baseNode && baseNode.title) !== str(mineNode && mineNode.title)) {
         entry.heuristicDiffs.push({
@@ -620,39 +604,12 @@
       entry.pinDiffs = diffPinsOfPair(baseNode, mineNode);
       entry.changes.pinChanged = entry.pinDiffs.added.length > 0 ||
         entry.pinDiffs.removed.length > 0 || entry.pinDiffs.changed.length > 0;
+      entry.changes.metadataChanged = entry.pinDiffs.metadataCount > 0;
 
       entries.push(entry);
       baseEntryByIndex.set(pair.baseIndex, entry);
       mineEntryByIndex.set(pair.mineIndex, entry);
-
-      // pin 映射：mine pin identity → base pin identity（供连线逻辑 key 使用）
-      // 在 makeLogicalMapper 中通过 ctx.minePinToBaseIdentity 查询
-      pair._baseNode = baseNode;
-      pair._mineNode = mineNode;
     });
-
-    // mine pin → base pin identity 映射
-    var minePinToBaseIdentity = new Map();
-    nodeMatch.pairs.forEach(function (pair) {
-      var basePins = asArr(pair._baseNode && pair._baseNode.pins);
-      var minePins = asArr(pair._mineNode && pair._mineNode.pins);
-      var pm = matchPins(basePins, minePins);
-      var mineGuid = normGuid(pair._mineNode && pair._mineNode.nodeGuid);
-      pm.pairs.forEach(function (pp) {
-        var bp = basePins[pp.baseIndex];
-        var mp = minePins[pp.mineIndex];
-        if (!bp || !mp) return;
-        minePinToBaseIdentity.set(mineGuid + '|' + pinIdentity(mp), pinIdentity(bp));
-      });
-    });
-
-    var ctx = {
-      baseNodeIndex: baseNodeIndex,
-      mineNodeIndex: mineNodeIndex,
-      baseEntryByIndex: baseEntryByIndex,
-      mineEntryByIndex: mineEntryByIndex,
-      minePinToBaseIdentity: minePinToBaseIdentity
-    };
 
     // 未匹配节点 → 新增 / 删除条目
     nodeMatch.unmatchedMine.forEach(function (mineIndex) {
@@ -670,15 +627,22 @@
         baseLogicalKey: null,
         logicalNodeKey: 'a:' + (normGuid(node && node.nodeGuid) || '@' + mineIndex),
         position: { base: null, mine: pos, delta: null },
-        changes: { added: true, removed: false, moved: false, propertyChanged: false, pinChanged: false, linkChanged: false },
+        changes: {
+          added: true, removed: false, moved: false, propertyChanged: false,
+          pinChanged: false, linkChanged: false, nameChanged: false, metadataChanged: false
+        },
         fieldDiffs: [],
+        nameDiff: null,
         propertyDiffs: [],
         heuristicDiffs: [],
         pinDiffs: {
           added: asArr(node && node.pins).map(function (p) { return summarizePin(p, node); }),
-          removed: [], changed: [], pinCountBase: 0, pinCountMine: asArr(node && node.pins).length, strategies: {}
+          removed: [], changed: [], metadata: [], metadataCount: 0,
+          pinCountBase: 0, pinCountMine: asArr(node && node.pins).length, strategies: {}
         },
         linkDiffs: { added: [], removed: [], unchangedCount: 0 },
+        noise: false,
+        noiseReasons: [],
         baseIncident: Object.create(null),
         mineIncident: Object.create(null)
       };
@@ -702,21 +666,45 @@
         baseLogicalKey: 'r:' + (normGuid(node && node.nodeGuid) || '@' + baseIndex),
         logicalNodeKey: 'r:' + (normGuid(node && node.nodeGuid) || '@' + baseIndex),
         position: { base: pos, mine: null, delta: null },
-        changes: { added: false, removed: true, moved: false, propertyChanged: false, pinChanged: false, linkChanged: false },
+        changes: {
+          added: false, removed: true, moved: false, propertyChanged: false,
+          pinChanged: false, linkChanged: false, nameChanged: false, metadataChanged: false
+        },
         fieldDiffs: [],
+        nameDiff: null,
         propertyDiffs: [],
         heuristicDiffs: [],
         pinDiffs: {
           added: [], removed: asArr(node && node.pins).map(function (p) { return summarizePin(p, node); }),
-          changed: [], pinCountBase: asArr(node && node.pins).length, pinCountMine: 0, strategies: {}
+          changed: [], metadata: [], metadataCount: 0,
+          pinCountBase: asArr(node && node.pins).length, pinCountMine: 0, strategies: {}
         },
         linkDiffs: { added: [], removed: [], unchangedCount: 0 },
+        noise: false,
+        noiseReasons: [],
         baseIncident: Object.create(null),
         mineIncident: Object.create(null)
       };
       entries.push(entry);
       baseEntryByIndex.set(baseIndex, entry);
     });
+
+    // 节点对象 → 条目（连线逻辑身份用；对象同一性可靠，避免 GUID 缺失时失配）
+    var baseEntryByNode = new Map();
+    var mineEntryByNode = new Map();
+    entries.forEach(function (entry) {
+      if (entry.base) baseEntryByNode.set(entry.base, entry);
+      if (entry.mine) mineEntryByNode.set(entry.mine, entry);
+    });
+
+    var ctx = {
+      baseNodeIndex: baseNodeIndex,
+      mineNodeIndex: mineNodeIndex,
+      baseEntryByIndex: baseEntryByIndex,
+      mineEntryByIndex: mineEntryByIndex,
+      baseEntryByNode: baseEntryByNode,
+      mineEntryByNode: mineEntryByNode
+    };
 
     // 收集连线（两侧）
     var baseCollected = collectEdges(baseGraph, 'base', ctx);
@@ -808,6 +796,32 @@
     var addedEntries = entries.filter(function (e) { return e.kind === 'added'; });
     var removedEntries = entries.filter(function (e) { return e.kind === 'removed'; });
 
+    // 噪声分类：noise=true 表示“只有噪声、无真实改动”，默认被「只看真实改动」过滤。
+    entries.forEach(function (entry) {
+      if (entry.kind !== 'matched') return;
+      var reasons = [];
+      if (entry.changes.moved) reasons.push('positionOnly');
+      if (entry.changes.nameChanged) reasons.push('nameOnly');
+      if (entry.changes.metadataChanged) reasons.push('pinMetadataOnly');
+      if (entry.heuristicDiffs.length) reasons.push('titleOnly');
+      var meaningful = entry.fieldDiffs.length > 0 || entry.propertyDiffs.length > 0 ||
+        entry.pinDiffs.added.length > 0 || entry.pinDiffs.removed.length > 0 ||
+        entry.pinDiffs.changed.length > 0 || entry.linkDiffs.added.length > 0 ||
+        entry.linkDiffs.removed.length > 0;
+      entry.noiseReasons = reasons;
+      entry.noise = !meaningful && reasons.length > 0;
+    });
+
+    // 计数器与引擎 graphSummary.noise 对齐：只在“仅该噪声类别”时计入对应类别。
+    var noise = { positionOnly: 0, nameOnly: 0, pinMetadataOnly: 0, titleOnly: 0, total: 0 };
+    matched.forEach(function (entry) {
+      if (!entry.noise) return;
+      noise.total++;
+      var categories = entry.noiseReasons.filter(function (reason) { return reason !== 'titleOnly'; });
+      if (!categories.length) noise.titleOnly++;
+      else if (categories.length === 1) noise[categories[0]]++;
+    });
+
     var stats = {
       graphName: graphName,
       graphStatus: status,
@@ -821,8 +835,15 @@
       nodesPinChanged: matched.filter(function (e) { return e.changes.pinChanged; }).length,
       nodesLinkChanged: matched.filter(function (e) { return e.changes.linkChanged; }).length,
       nodesChanged: matched.filter(function (e) {
-        return e.changes.moved || e.changes.propertyChanged || e.changes.pinChanged || e.changes.linkChanged;
+        return e.changes.moved || e.changes.propertyChanged || e.changes.pinChanged ||
+          e.changes.linkChanged || e.changes.nameChanged || e.changes.metadataChanged;
       }).length,
+      nodesMeaningful: matched.filter(function (e) {
+        return !e.noise && (e.changes.moved || e.changes.propertyChanged ||
+          e.changes.pinChanged || e.changes.linkChanged);
+      }).length,
+      nodesNoise: noise.total,
+      noise: noise,
       pinsBase: matched.reduce(function (sum, e) { return sum + e.pinDiffs.pinCountBase; }, 0),
       pinsMine: matched.reduce(function (sum, e) { return sum + e.pinDiffs.pinCountMine; }, 0),
       pinsAdded: matched.reduce(function (sum, e) { return sum + e.pinDiffs.added.length; }, 0),
@@ -894,18 +915,23 @@
           : { base: pos, mine: null, delta: null },
         changes: {
           added: isAdded, removed: !isAdded, moved: false,
-          propertyChanged: false, pinChanged: false, linkChanged: false
+          propertyChanged: false, pinChanged: false, linkChanged: false,
+          nameChanged: false, metadataChanged: false
         },
         fieldDiffs: [],
+        nameDiff: null,
         propertyDiffs: [],
         heuristicDiffs: [],
         pinDiffs: {
           added: isAdded ? asArr(node && node.pins).map(function (p) { return summarizePin(p, node); }) : [],
           removed: isAdded ? [] : asArr(node && node.pins).map(function (p) { return summarizePin(p, node); }),
-          changed: [], pinCountBase: isAdded ? 0 : asArr(node && node.pins).length,
+          changed: [], metadata: [], metadataCount: 0,
+          pinCountBase: isAdded ? 0 : asArr(node && node.pins).length,
           pinCountMine: isAdded ? asArr(node && node.pins).length : 0, strategies: {}
         },
         linkDiffs: { added: [], removed: [], unchangedCount: 0 },
+        noise: false,
+        noiseReasons: [],
         baseIncident: Object.create(null),
         mineIncident: Object.create(null)
       };
@@ -923,6 +949,8 @@
       nodesRemoved: status === 'removed' ? nodes.length : 0,
       nodesMatched: 0, nodesMoved: 0, nodesPropertyChanged: 0,
       nodesPinChanged: 0, nodesLinkChanged: 0, nodesChanged: 0,
+      nodesMeaningful: 0, nodesNoise: 0,
+      noise: { positionOnly: 0, nameOnly: 0, pinMetadataOnly: 0, titleOnly: 0, total: 0 },
       pinsBase: 0, pinsMine: 0, pinsAdded: 0, pinsRemoved: 0, pinsChanged: 0,
       linksBase: 0, linksMine: 0, linksAdded: 0, linksRemoved: 0, linksUnchanged: 0,
       danglingLinks: 0, matchStrategies: {}, danglingLinksDetails: { base: 0, mine: 0, invalidDirection: 0 }
@@ -994,6 +1022,8 @@
       graphsWithChanges: 0,
       nodesBase: 0, nodesMine: 0, nodesAdded: 0, nodesRemoved: 0, nodesMatched: 0,
       nodesMoved: 0, nodesPropertyChanged: 0, nodesPinChanged: 0, nodesLinkChanged: 0, nodesChanged: 0,
+      nodesMeaningful: 0, nodesNoise: 0,
+      noise: { positionOnly: 0, nameOnly: 0, pinMetadataOnly: 0, titleOnly: 0, total: 0 },
       pinsBase: 0, pinsMine: 0, pinsAdded: 0, pinsRemoved: 0, pinsChanged: 0,
       linksBase: 0, linksMine: 0, linksAdded: 0, linksRemoved: 0, linksUnchanged: 0,
       danglingLinks: 0,
@@ -1014,6 +1044,11 @@
     total.nodesPinChanged += graphStats.nodesPinChanged;
     total.nodesLinkChanged += graphStats.nodesLinkChanged;
     total.nodesChanged += graphStats.nodesChanged;
+    total.nodesMeaningful += graphStats.nodesMeaningful;
+    total.nodesNoise += graphStats.nodesNoise;
+    ['positionOnly', 'nameOnly', 'pinMetadataOnly', 'titleOnly', 'total'].forEach(function (key) {
+      total.noise[key] += graphStats.noise[key];
+    });
     total.pinsBase += graphStats.pinsBase;
     total.pinsMine += graphStats.pinsMine;
     total.pinsAdded += graphStats.pinsAdded;
@@ -1129,6 +1164,7 @@
       nodePosition: nodePosition,
       diffPropertyMaps: diffPropertyMaps,
       pinIdentity: pinIdentity,
+      normPinValue: normPinValue,
       nodeTitle: nodeTitle,
       summarizePin: summarizePin
     }

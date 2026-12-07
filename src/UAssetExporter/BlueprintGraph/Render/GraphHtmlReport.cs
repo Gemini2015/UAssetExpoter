@@ -316,6 +316,19 @@ public static class GraphHtmlReport
             ["pinsChanged"] = s.PinsChanged,
             ["linksAdded"] = s.LinksAdded,
             ["linksRemoved"] = s.LinksRemoved,
+            // R1 噪声归因（additive）：三个只读计数器不参与 HasChanges/TotalChanges；
+            // noise.total 供前端直接展示“噪声 Z”，避免前端重复求和。
+            // meaningfulTotal = max(0, TotalChanges - positionOnly)：
+            // TotalChanges 中只有 NodesPositionChanged 会把 position-only 节点计入；
+            // nameOnly / pinMetadataOnly 对应节点本来就不在任何 legacy 计数字段里，不能再减一次（否则双重扣减）。
+            ["noise"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["positionOnly"] = s.NoisePositionOnly,
+                ["nameOnly"] = s.NoiseNameOnly,
+                ["pinMetadataOnly"] = s.NoisePinMetadataOnly,
+                ["total"] = s.NoisePositionOnly + s.NoiseNameOnly + s.NoisePinMetadataOnly,
+            },
+            ["meaningfulTotal"] = Math.Max(0, s.TotalChanges - s.NoisePositionOnly),
         };
     }
 

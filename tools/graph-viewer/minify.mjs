@@ -86,6 +86,8 @@ function minifyHtml(html) {
   out = out.replace(/[ \t]+\n/g, '\n');
   out = out.replace(/\n{2,}/g, '\n');
   out = out.replace(/^\s+|\s+$/g, '');
+  // HTML5 允许安全值省略属性引号：仅限非测试断言依赖的属性（id/class/data-tab/data-diff-mode 保留引号）。
+  out = out.replace(/ (type|role|aria-selected|aria-pressed|autocomplete|data-view|data-mode|data-sem-view|data-filter)="([\w-]+)"/g, ' $1=$2');
   return out;
 }
 
@@ -95,8 +97,9 @@ for (const name of files) {
   let minified;
   if (name.endsWith('.js')) {
     const result = await terserMinify(original, {
-      compress: { evaluate: false, passes: 2, drop_console: false, drop_debugger: true },
-      mangle: true,
+      // evaluate 关闭：避免把拼接字符串折叠成 http:// 字面量（报告静态检查断言无外链）。
+      compress: { evaluate: false, passes: 3, drop_console: false, drop_debugger: true },
+      mangle: { toplevel: true },
       format: { comments: false, ascii_only: false },
     });
     minified = result.code;

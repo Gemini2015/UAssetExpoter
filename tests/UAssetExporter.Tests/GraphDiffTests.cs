@@ -237,6 +237,55 @@ public class GraphDiffTests
         GraphTestData.AssertSummaryEmpty(ignored.Summary);
     }
 
+    [Fact]
+    public void AbpFixturePair_RealControlRigPinAdditions_AreNotSwallowed()
+    {
+        // R1 降噪 ground truth：ABP_10001 版本对里 ControlRig 节点真实新增 ShoulderLOffset /
+        // ShoulderROffset 两个 input pin，并伴随 CustomPinProperties 与连线变化。
+        // 这些真实改动必须继续被检出，不得被噪声音量或集合比较口径吞掉。
+        const string abpOld = "ABP_10001_old.uasset";
+        const string abpNew = "ABP_10001_new.uasset";
+        GraphDocument oldDocument = GraphTestData.Extract(abpOld).Document;
+        GraphDocument newDocument = GraphTestData.Extract(abpNew).Document;
+
+        GraphDiffResult result = GraphDiffEngine.Compare(oldDocument, newDocument);
+
+        Assert.True(result.HasChanges);
+        Assert.Equal(2, result.Summary.PinsAdded);
+        Assert.Equal(0, result.Summary.PinsRemoved);
+        Assert.Equal(1, result.Summary.NodesPinChanged);
+        Assert.Equal(1, result.Summary.NodesPropertyChanged);
+        Assert.Equal(2, result.Summary.NodesAdded);
+        Assert.Equal(0, result.Summary.NodesRemoved);
+        Assert.True(result.Summary.LinksAdded >= 2, $"新增 Shoulder pin 对应连线应被检出，实际 {result.Summary.LinksAdded}");
+        Assert.True(result.Summary.NodesLinkChanged >= 1, "新增 pin 的连线变化应计入 nodesLinkChanged");
+        Assert.Equal(0, result.Summary.NoisePositionOnly);
+        Assert.Equal(0, result.Summary.NoiseNameOnly);
+        Assert.Equal(0, result.Summary.NoisePinMetadataOnly);
+
+        // 直接核对提取结果中的真实 pin 增删，避免只依赖汇总计数自洽。
+        GraphNode newControlRigNode = newDocument.Graphs
+            .SelectMany(graph => graph.Nodes)
+            .First(node => node.Pins.Any(pin => pin.Name == "ShoulderLOffset"));
+        GraphNode? oldControlRigNode = oldDocument.Graphs
+            .SelectMany(graph => graph.Nodes)
+            .FirstOrDefault(node => node.NodeGuid == newControlRigNode.NodeGuid);
+        Assert.NotNull(oldControlRigNode);
+
+        string shoulderLInput = "ShoulderLOffset|" + GraphConstants.DirectionInput;
+        string shoulderRInput = "ShoulderROffset|" + GraphConstants.DirectionInput;
+        var oldPinKeys = oldControlRigNode!.Pins
+            .Select(pin => pin.Name + "|" + pin.Direction)
+            .ToHashSet(StringComparer.Ordinal);
+        var newPinKeys = newControlRigNode.Pins
+            .Select(pin => pin.Name + "|" + pin.Direction)
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.DoesNotContain(shoulderLInput, oldPinKeys);
+        Assert.DoesNotContain(shoulderRInput, oldPinKeys);
+        Assert.Contains(shoulderLInput, newPinKeys);
+        Assert.Contains(shoulderRInput, newPinKeys);
+    }
+
     // ------------------------------------------------------------------
     // 构造变异样本的查找辅助
     // ------------------------------------------------------------------

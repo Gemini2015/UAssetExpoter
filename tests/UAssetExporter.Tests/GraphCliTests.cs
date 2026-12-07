@@ -49,6 +49,8 @@ public class GraphCliTests
         using var document = JsonDocument.Parse(json);
         JsonElement root = document.RootElement;
         Assert.False(root.GetProperty("graphSummary").GetProperty("hasChanges").GetBoolean());
+        Assert.Equal(0, root.GetProperty("graphSummary").GetProperty("noise").GetProperty("total").GetInt32());
+        Assert.Equal(0, root.GetProperty("graphSummary").GetProperty("meaningfulTotal").GetInt32());
         Assert.Equal(4, root.GetProperty("base").GetProperty("document").GetProperty("graphs").GetArrayLength());
 
         // 完整语义 diff 载荷：Player 对 = 2 Changed（含 1 条二进制 RawSerialHash）+ 1 Removed。
@@ -268,6 +270,16 @@ public class GraphCliTests
         Assert.False(root.GetProperty("semantic").GetProperty("hasChanges").GetBoolean());
         Assert.True(root.GetProperty("graphSummary").GetProperty("hasChanges").GetBoolean());
         Assert.Equal(1, root.GetProperty("graphSummary").GetProperty("nodesPositionChanged").GetInt32());
+
+        // R1 payload（端到端 CLI 报告）：位置-only 节点归入 noise.positionOnly，
+        // meaningfulTotal = max(0, TotalChanges - positionOnly) = 0（该变化只由位置构成）。
+        JsonElement graphSummary = root.GetProperty("graphSummary");
+        JsonElement noise = graphSummary.GetProperty("noise");
+        Assert.Equal(1, noise.GetProperty("positionOnly").GetInt32());
+        Assert.Equal(0, noise.GetProperty("nameOnly").GetInt32());
+        Assert.Equal(0, noise.GetProperty("pinMetadataOnly").GetInt32());
+        Assert.Equal(1, noise.GetProperty("total").GetInt32());
+        Assert.Equal(0, graphSummary.GetProperty("meaningfulTotal").GetInt32());
     }
 }
 

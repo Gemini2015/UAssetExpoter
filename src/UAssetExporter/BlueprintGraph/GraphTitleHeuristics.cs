@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace UAssetExporter.BlueprintGraph;
 
 /// <summary>
@@ -7,6 +9,12 @@ namespace UAssetExporter.BlueprintGraph;
 /// </summary>
 internal static class GraphTitleHeuristics
 {
+    /// <summary>
+    /// 裸整数文本（典型是未解析的对象引用 package index，如 "-29"）：它只是序列化索引，
+    /// 跨版本重存会漂移，不能当标题用；命中后跳过并尝试下一个候选/exportName。
+    /// </summary>
+    private static readonly Regex BareIntegerPattern = new("^-?\\d+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     /// <summary>按优先级尝试的属性键（与 POC AssetExtractor.BuildTitle 一致）。</summary>
     private static readonly string[] CandidateKeys =
     {
@@ -28,9 +36,16 @@ internal static class GraphTitleHeuristics
             if (!properties.TryGetValue(key, out object? value)) continue;
             if (value is not string text) continue;
             if (string.IsNullOrWhiteSpace(text) || text == "None") continue;
+            if (IsBareInteger(text)) continue;
             return text;
         }
 
         return fallback;
+    }
+
+    /// <summary>裸整数文本（含负号）视为未解析的序列化索引，不作为标题候选。</summary>
+    private static bool IsBareInteger(string text)
+    {
+        return BareIntegerPattern.IsMatch(text.Trim());
     }
 }
