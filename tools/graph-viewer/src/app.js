@@ -753,7 +753,7 @@
     }
   }
 
-  /** 隐藏项的分类明细文案（imports 索引漂移 / 序列化簿记 / 二进制兜底 / 存档元信息）。 */
+  /** 隐藏项的分类明细文案（imports 索引漂移 / 序列化簿记 / 二进制兜底 / 存档元信息 / 图覆盖）。 */
   function hiddenBreakdownText(sem) {
     if (!sem || !sem.hidden) return '';
     var parts = [];
@@ -761,7 +761,8 @@
       ['imports', 'imports 索引漂移'],
       ['serialization', '序列化簿记'],
       ['binaryFallback', '二进制兜底'],
-      ['derivedSaveMetadata', '存档元信息']
+      ['derivedSaveMetadata', '存档元信息'],
+      ['graphCovered', '图覆盖']
     ].forEach(function (pair) {
       var count = num(sem.hidden[pair[0]]);
       if (count) parts.push(pair[1] + ' ' + count + ' 条');

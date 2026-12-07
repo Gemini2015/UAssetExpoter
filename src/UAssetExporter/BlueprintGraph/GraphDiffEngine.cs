@@ -6,9 +6,12 @@ using System.Text.Json;
 namespace UAssetExporter.BlueprintGraph;
 
 /// <summary>
-/// 蓝图 node-graph 语义 diff（Round-2 契约 + R1 噪声治理）。移植/收敛自 POC viewer 的 diff.js 统计口径：
+/// 蓝图 node-graph 语义 diff（Round-2 契约 + R1 噪声治理 + R2 节点匹配对齐）。
+/// 移植/收敛自 POC viewer 的 diff.js 统计口径：
 /// - 图按 name 匹配（其次 graphGuid）；
-/// - 节点按 nodeGuid 匹配（nodeGuid 缺失时退化为 exportName / className）；
+/// - 节点按前端 diff.js 一致的 4 趟匹配：nodeGuid → exportName → className+position → className+title
+///   （每趟只对仍未匹配的节点配对；GUID 与导出名同时漂移时靠位置/标题兜底，不再产生伪 nodesAdded/Removed；
+///   base 侧重复身份保留 warning，输出按 base 下标确定）；
 /// - pin 按 pinGuid 匹配，失败后退化为 (name, direction)（与前端一致；GUID 漂移不再产生伪 pin 差异）；
 /// - pin 字段分「语义字段」（name/direction/containerType/defaultValue/defaultObject，值做稳定归一化）
 ///   与「显示元数据」（friendlyName/isHidden/isNotConnectable，差异只计入噪声）；
@@ -228,14 +231,16 @@ public static class GraphDiffEngine
 
     // ---- 匹配 ----
 
-    private static string NodeKey(GraphNode node)
-    {
-        string guid = NormalizeGuid(node.NodeGuid);
-        if (!string.IsNullOrEmpty(guid)) return "guid:" + guid;
-        if (!string.IsNullOrEmpty(node.ExportName)) return "export:" + node.ExportName;
-        return "object:" + node.ClassName;
-    }
-
+    /// <summary>
+    /// 节点匹配（与前端 tools/graph-viewer/src/diff.js 的 matchNodes 一致的多趟策略）：
+    /// <list type="number">
+    /// <item>nodeGuid（归一化小写；缺失不参与本趟）；</item>
+    /// <item>exportName（K2Node_CallFunction_4 → _7 这类重存命名漂移）；</item>
+    /// <item>className+position（GUID / 导出名同时漂移但节点类型与位置未变）；</item>
+    /// <item>className+title（最后兜底，位置也漂移时按类型+标题配对）。</item>
+    /// </list>
+    /// 每趟只对仍未匹配的节点按 base 出现顺序配对（确定性输出）；base 侧重复身份保留 warning。
+    /// </summary>
     private static void MatchNodes(
         List<GraphNode> baseNodes,
         List<GraphNode> mineNodes,
@@ -246,12 +251,78 @@ public static class GraphDiffEngine
         out List<int> unmatchedMine)
     {
         var pairsList = new List<(int BaseIndex, int MineIndex)>();
+        var baseUsed = new bool[baseNodes.Count];
         var mineUsed = new bool[mineNodes.Count];
-        var baseByKey = new Dictionary<string, Queue<int>>(StringComparer.Ordinal);
-        var duplicateKeys = new HashSet<string>(StringComparer.Ordinal);
+        var duplicateKeys = new SortedSet<string>(StringComparer.Ordinal);
+
+        // 4 趟匹配：键为 null（空）时该节点不参与本趟。
+        MatchNodesPass(baseNodes, mineNodes, baseUsed, mineUsed, pairsList, duplicateKeys,
+            static node =>
+            {
+                string guid = NormalizeGuid(node.NodeGuid);
+                return guid.Length == 0 ? null : "guid:" + guid;
+            });
+        MatchNodesPass(baseNodes, mineNodes, baseUsed, mineUsed, pairsList, duplicateKeys,
+            static node => string.IsNullOrEmpty(node.ExportName) ? null : "export:" + node.ExportName);
+        MatchNodesPass(baseNodes, mineNodes, baseUsed, mineUsed, pairsList, duplicateKeys,
+            static node =>
+            {
+                if (string.IsNullOrEmpty(node.ClassName)) return null;
+                var position = node.Position;
+                return "classpos:" + node.ClassName + "@" +
+                       (position?.X ?? 0).ToString(CultureInfo.InvariantCulture) + "," +
+                       (position?.Y ?? 0).ToString(CultureInfo.InvariantCulture);
+            });
+        MatchNodesPass(baseNodes, mineNodes, baseUsed, mineUsed, pairsList, duplicateKeys,
+            static node =>
+            {
+                if (string.IsNullOrEmpty(node.ClassName) || string.IsNullOrEmpty(node.Title)) return null;
+                return "classtitle:" + node.ClassName + "#" + node.Title;
+            });
+
+        foreach (string duplicate in duplicateKeys.Take(10))
+        {
+            warnings.Add(new GraphWarning(ParseStages.GraphDiff,
+                "graph '" + graphName + "' base 侧存在重复节点身份 " + duplicate + "；按出现顺序配对"));
+        }
+
+        var unmatchedBaseList = new List<int>();
         for (int i = 0; i < baseNodes.Count; i++)
         {
-            string key = NodeKey(baseNodes[i]);
+            if (!baseUsed[i]) unmatchedBaseList.Add(i);
+        }
+
+        var unmatchedMineList = new List<int>();
+        for (int i = 0; i < mineNodes.Count; i++)
+        {
+            if (!mineUsed[i]) unmatchedMineList.Add(i);
+        }
+
+        pairsList.Sort((a, b) => a.BaseIndex.CompareTo(b.BaseIndex));
+        pairs = pairsList;
+        unmatchedBase = unmatchedBaseList;
+        unmatchedMine = unmatchedMineList;
+    }
+
+    /// <summary>
+    /// 单趟节点配对：把 base 侧未匹配节点按 key 分桶（出现顺序），再按 mine 顺序为每个未匹配节点
+    /// 取同 key 的最早 base 节点。key 为 null/空表示该节点本趟不参与。base 侧重复 key 记入 warning 集合。
+    /// </summary>
+    private static void MatchNodesPass(
+        List<GraphNode> baseNodes,
+        List<GraphNode> mineNodes,
+        bool[] baseUsed,
+        bool[] mineUsed,
+        List<(int BaseIndex, int MineIndex)> pairs,
+        SortedSet<string> duplicateKeys,
+        Func<GraphNode, string?> keySelector)
+    {
+        var baseByKey = new Dictionary<string, Queue<int>>(StringComparer.Ordinal);
+        for (int i = 0; i < baseNodes.Count; i++)
+        {
+            if (baseUsed[i]) continue;
+            string? key = keySelector(baseNodes[i]);
+            if (string.IsNullOrEmpty(key)) continue;
             if (!baseByKey.TryGetValue(key, out Queue<int>? queue))
             {
                 queue = new Queue<int>();
@@ -265,38 +336,18 @@ public static class GraphDiffEngine
             queue.Enqueue(i);
         }
 
-        foreach (string duplicate in duplicateKeys.OrderBy(k => k, StringComparer.Ordinal).Take(10))
-        {
-            warnings.Add(new GraphWarning(ParseStages.GraphDiff,
-                "graph '" + graphName + "' base 侧存在重复节点身份 " + duplicate + "；按出现顺序配对"));
-        }
-
+        if (baseByKey.Count == 0) return;
         for (int i = 0; i < mineNodes.Count; i++)
         {
-            string key = NodeKey(mineNodes[i]);
+            if (mineUsed[i]) continue;
+            string? key = keySelector(mineNodes[i]);
+            if (string.IsNullOrEmpty(key)) continue;
             if (!baseByKey.TryGetValue(key, out Queue<int>? queue) || queue.Count == 0) continue;
-            pairsList.Add((queue.Dequeue(), i));
+            int baseIndex = queue.Dequeue();
+            baseUsed[baseIndex] = true;
             mineUsed[i] = true;
+            pairs.Add((baseIndex, i));
         }
-
-        var unmatchedBaseList = new List<int>();
-        var usedBase = new HashSet<int>();
-        foreach (var pair in pairsList) usedBase.Add(pair.BaseIndex);
-        for (int i = 0; i < baseNodes.Count; i++)
-        {
-            if (!usedBase.Contains(i)) unmatchedBaseList.Add(i);
-        }
-
-        var unmatchedMineList = new List<int>();
-        for (int i = 0; i < mineNodes.Count; i++)
-        {
-            if (!mineUsed[i]) unmatchedMineList.Add(i);
-        }
-
-        pairsList.Sort((a, b) => a.BaseIndex.CompareTo(b.BaseIndex));
-        pairs = pairsList;
-        unmatchedBase = unmatchedBaseList;
-        unmatchedMine = unmatchedMineList;
     }
 
     private static void MatchGraphs(

@@ -43,6 +43,8 @@ const requiredPlaceholders = [
   'DIFF_JS',
   'APP_JS',
   'DATA_JSON',
+  'LEVEL2_NOTICE',
+  'LEVEL3_NOTICE',
 ];
 
 if (!fs.existsSync(resourceDir)) {

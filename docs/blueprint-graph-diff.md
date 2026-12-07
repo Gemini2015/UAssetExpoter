@@ -47,11 +47,26 @@
 真实项目语料实测（23 对可做图 diff 的蓝图/ABP 资产，修复前后同一批报告）：图 diff 变更事实 121 → 63，
 其中噪声 58 → 0（噪声占比 47.9% → 0%），"有变更但全是噪声"的报告 5 → 0，真实改动 63/63 保留。
 
+**语义 diff 图覆盖噪声治理（R2）**：语义 diff（结构化双栏/console/JSON）里与图 diff 重复的序列化噪声
+归入新分类 `graphCovered`（中文「图覆盖」），精简模式隐藏、完整模式仍可见（`category=graphCovered`）：
+
+- 图节点/图导出对象：导出名命中 `K2Node_` / `AnimGraphNode_` / `AnimState*` / `AnimGraph*` / `EdGraph*` /
+  `AnimationGraph*` / `AnimationState*` / `AnimBlueprintExtension_*` 前缀的对象差异（节点重建、导出名漂移、编译派生扩展数据等）；
+- 图导出的节点引用列表（`OtherExports[Name=<图导出>].Properties.Nodes[...]`）；
+- 图派生统计（`Graphs[...].NodeCount/FunctionFlags/Type`）；
+- `Functions[...]` 导出名尾号槽位漂移（去掉末尾 `_\d+` 后相同才算噪声；真实函数改名仍保留为语义）。
+
+真实项目语料 27 对实测：精简可见语义变更 **9335 → 8809**（隐藏 526 条图覆盖噪声；ABP 79→8、
+bp_tutorialmanager 70→0、bp_player 74→11），**真实改动误藏 0 条**（GT 110/110），完整模式变更集合、
+`HasChanges`、退出码、摘要原始计数逐对不变；非蓝图输出不受影响（YAML 逐字节一致；JSON 仅新增固定分类键）。
+两个边界：`bp_tutorialmanager` 语义视图为 0，真实改动由图 diff（graphSummary 19）展示；`.Properties.Nodes[`
+规则对 ControlRig 也会生效（隐藏的是节点引用槽位，节点本体/Links/DefaultProperties 语义仍可见，完整模式仍可查）。
+
 **精简 / 完整模式**：
 
 - 精简（默认）：隐藏 UE 序列化机制噪声 —— imports 按值集合比较（只报真正新增/删除，消除索引漂移）、
   `PathSegmentStartIndex/PathSegmentCount` 等簿记、`RawSerialHash/ExtrasHash/Payloads.*` 等字节兜底（聚合计数）、
-  `Package.ImportCount/ExportCount/RecordedEngineVersion` 等存档派生元信息。
+  `Package.ImportCount/ExportCount/RecordedEngineVersion` 等存档派生元信息，以及 **`graphCovered` 图覆盖噪声**（R2）。
 - 完整：历史行为全量展示。模式只影响展示，不影响退出码（有任一原始差异即 exit 1）。
 - 命令行对应参数 `--diff-mode=concise|full`（默认 concise），HTML 内切换不重新生成报告，选择本地记忆。
 

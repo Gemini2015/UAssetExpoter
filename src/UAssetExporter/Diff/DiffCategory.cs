@@ -5,8 +5,8 @@ namespace UAssetExporter.Diff;
 /// <b>不改变</b> <see cref="DiffReport.HasChanges"/>、退出码与摘要原始计数。
 /// <para>
 /// 分类判据见 <see cref="DiffClassification"/>；精简模式（<see cref="DiffMode.Concise"/>）默认隐藏
-/// <see cref="Imports"/> 索引漂移、<see cref="Serialization"/>、<see cref="BinaryFallback"/> 与
-/// <see cref="DerivedSaveMetadata"/>，完整模式（<see cref="DiffMode.Full"/>）全量展示。
+/// <see cref="Imports"/> 索引漂移、<see cref="Serialization"/>、<see cref="BinaryFallback"/>、
+/// <see cref="DerivedSaveMetadata"/> 与 <see cref="GraphCovered"/>，完整模式（<see cref="DiffMode.Full"/>）全量展示。
 /// </para>
 /// </summary>
 public enum DiffCategory
@@ -37,18 +37,29 @@ public enum DiffCategory
     /// 由资产内容/编辑环境推导，不是被测资产的用户语义。<c>ObjectVersion/PackageFlags</c> 等仍算语义（保守）。
     /// </summary>
     DerivedSaveMetadata = 4,
+
+    /// <summary>
+    /// 图覆盖差异：蓝图 / 动画蓝图的 <b>node graph 已覆盖</b> 的派生噪声 —— 图节点的导出对象
+    /// （<c>K2Node_*</c> / <c>AnimGraphNode_*</c> / <c>AnimBlueprintExtension_*</c> 等）重建/重命名、
+    /// <c>Graphs[...].NodeCount/FunctionFlags/Type</c> 等图派生统计、图导出上的
+    /// <c>.Properties.Nodes[...]</c> 节点引用列表、以及 <c>Functions[...]</c> 只差末尾 <c>_&lt;数字&gt;</c>
+    /// 槽位的导出名漂移。这些差异在图 diff / Node Graph 里已有更准确的呈现，语义 diff 重复输出只会淹没
+    /// 真实改动；判据见 <see cref="ConciseDiffRules"/> 的图覆盖规则。精简模式隐藏、完整模式可见。
+    /// </summary>
+    GraphCovered = 5,
 }
 
 /// <summary><see cref="DiffCategory"/> 的稳定 JSON / 报告文本名称（续期兼容契约）。</summary>
 public static class DiffCategoryNames
 {
-    /// <summary>camelCase JSON 名：semantic / imports / serialization / binaryFallback / derivedSaveMetadata。</summary>
+    /// <summary>camelCase JSON 名：semantic / imports / serialization / binaryFallback / derivedSaveMetadata / graphCovered。</summary>
     public static string ToJsonName(DiffCategory category) => category switch
     {
         DiffCategory.Imports => "imports",
         DiffCategory.Serialization => "serialization",
         DiffCategory.BinaryFallback => "binaryFallback",
         DiffCategory.DerivedSaveMetadata => "derivedSaveMetadata",
+        DiffCategory.GraphCovered => "graphCovered",
         _ => "semantic",
     };
 
@@ -59,6 +70,7 @@ public static class DiffCategoryNames
         DiffCategory.Serialization => "序列化簿记",
         DiffCategory.BinaryFallback => "二进制兜底",
         DiffCategory.DerivedSaveMetadata => "存档元信息",
+        DiffCategory.GraphCovered => "图覆盖",
         _ => "语义",
     };
 
@@ -81,6 +93,9 @@ public static class DiffCategoryNames
                 return true;
             case "derivedsavemetadata":
                 category = DiffCategory.DerivedSaveMetadata;
+                return true;
+            case "graphcovered":
+                category = DiffCategory.GraphCovered;
                 return true;
             default:
                 category = DiffCategory.Semantic;

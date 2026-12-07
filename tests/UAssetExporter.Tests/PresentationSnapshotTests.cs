@@ -19,7 +19,8 @@ namespace UAssetExporter.Tests;
 /// <item>无 presentation 时报告与旧输出等价（additive）；</item>
 /// <item>CLI <c>--format=html</c> 集成（ABP/CR 真实夹具对）与报告体积增量预算（≤15%）。</item>
 /// </list>
-/// 夹具：ABP_10001_old/new（真实 ABP 版本对，79 条精简差异）与 CR_10003_old/new（ControlRig 对，812 条）。
+/// 夹具：ABP_10001_old/new（真实 ABP 版本对，R2 图覆盖规则隐藏 71 条 graphCovered 噪声后精简差异为 8 条：
+/// 7 条真实 DefaultProperties 变化 + 1 条 imports 集合新增）与 CR_10003_old/new（ControlRig 对，804 条精简差异）。
 /// </summary>
 public class PresentationSnapshotTests
 {
@@ -67,7 +68,7 @@ public class PresentationSnapshotTests
         var snapshots = Assert.IsType<Dictionary<string, object?>>(payload["snapshots"]);
         Assert.Equal(1, snapshots["v"]);
         Assert.Equal("gzip+base64", snapshots["encoding"]);
-        Assert.Equal(9, snapshots["entityCount"]);
+        Assert.Equal(4, snapshots["entityCount"]);
         Assert.False(string.IsNullOrEmpty(Assert.IsType<string>(snapshots["data"])));
 
         // 解码 gzip+base64 后是合法 JSON 的 SnapshotBundle。
@@ -76,7 +77,7 @@ public class PresentationSnapshotTests
         JsonElement root = bundle.RootElement;
         Assert.Equal(1, root.GetProperty("v").GetInt32());
         JsonElement entities = root.GetProperty("entities");
-        Assert.Equal(9, entities.GetArrayLength());
+        Assert.Equal(4, entities.GetArrayLength());
         Assert.Equal(snapshots["entityCount"], entities.GetArrayLength());
 
         var keys = new HashSet<string>(StringComparer.Ordinal);
@@ -93,24 +94,24 @@ public class PresentationSnapshotTests
             Assert.DoesNotContain("Imports[", key, StringComparison.Ordinal);
         }
 
-        // ABP 真实夹具对：11 个 S0 实体组 − 1 个 imports 合成行 − 1 个 AnimBlueprintExtension 派生实体 = 9。
-        Assert.Equal(9, keys.Count);
-        Assert.Contains("OtherExports[Name=AnimGraphNode_ControlRig_0]", keys);
-        Assert.Contains("OtherExports[Name=AnimGraph]", keys);
-        Assert.Contains("OtherExports[Name=K2Node_VariableGet_10,Owner=AnimGraph]", keys);
-        Assert.Contains("OtherExports[Name=K2Node_VariableGet_12,Owner=AnimGraph]", keys);
-        Assert.Contains("Graphs[Name=ExecuteUbergraph_ABP_10001]", keys);
+        // ABP 真实夹具对：R2 图覆盖规则把 node graph 派生噪声（graphCovered 71 条）移出精简视图后，
+        // concise 只剩 7 条真实 DefaultProperties 变化 + 1 条 imports 合成行 → 4 个实体。
+        // 快照仍然只对「被 concise 触及对象」生成：OtherExports / Graphs 实体不再出现。
+        Assert.Equal(4, keys.Count);
         Assert.Contains("DefaultProperties.AnimGraphNode_ControlRig", keys);
         Assert.Contains("DefaultProperties.MouthRotation", keys);
         Assert.Contains("DefaultProperties.__CustomProperty_ShoulderLOffset_1837193B4193504B9C83B6B241907C3C", keys);
         Assert.Contains("DefaultProperties.__CustomProperty_ShoulderROffset_1837193B4193504B9C83B6B241907C3C", keys);
+        Assert.All(keys, key => Assert.StartsWith("DefaultProperties.", key, StringComparison.Ordinal));
 
         SnapshotBuildStats stats = fixture.Presentation.Stats;
-        Assert.Equal(79, stats.ConciseChanges);
+        Assert.Equal(8, stats.ConciseChanges);
         Assert.Equal(1, stats.SyntheticImports);
-        Assert.Equal(10, stats.EntityGroups);
-        Assert.Equal(9, stats.Entities);
-        Assert.True(stats.SkippedDerived >= 1, "AnimBlueprintExtension 派生实体应被跳过");
+        Assert.Equal(4, stats.EntityGroups);
+        Assert.Equal(4, stats.Entities);
+        Assert.Equal(7, stats.MarkedLeaves);
+        Assert.Equal(0, stats.SkippedDerived);
+        Assert.Equal(0, stats.SkippedOversize);
         Assert.True(stats.GzipBytes > 0 && stats.Base64Bytes > stats.GzipBytes);
         _output.WriteLine(
             $"ABP S1: entities={stats.Entities}/{stats.EntityGroups}, nodes={stats.TotalNodes}, " +
@@ -127,7 +128,7 @@ public class PresentationSnapshotTests
     {
         // 注意：ControlRig 走 CLI 的 SafeParse 两阶段解析（AssetLoader），与测试内 UAssetAPI 直读的导出树可能不同，
         // 因此 CR 的 rawRef 完整性在生产链路上验证（Cli_HtmlReport_CrPair_* 用例），这里用 ABP 真实夹具对。
-        AssertRawRefIntegrity(Abp.Value, expectedCoveredChanges: 46);
+        AssertRawRefIntegrity(Abp.Value, expectedCoveredChanges: 7);
     }
 
     private void AssertRawRefIntegrity(DiffFixture fixture, int expectedCoveredChanges)
@@ -246,8 +247,67 @@ public class PresentationSnapshotTests
         AssertCleanBundle(Abp.Value.Presentation!.BundleJson);
 
         SnapshotBuildStats stats = Abp.Value.Presentation!.Stats;
-        Assert.Contains("OtherExports[Name=AnimBlueprintExtension_PropertyAccess_0]", stats.SkippedDerivedKeys);
-        Assert.DoesNotContain(stats.SkippedDerivedKeys, key => key.Contains("AnimGraphNode_ControlRig", StringComparison.Ordinal));
+        // R2：ABP 精简视图不再包含 graphCovered 变更（AnimBlueprintExtension_* / Graphs[...] / OtherExports[Name=*]），
+        // 这些「派生实体」根本不会进入快照构建，因此既无跳过记录，也不会出现在 bundle 里。
+        Assert.Equal(0, stats.SkippedDerived);
+        Assert.Empty(stats.SkippedDerivedKeys);
+        Assert.All(ExtractEntityKeys(Abp.Value.Presentation!.BundleJson), key =>
+            Assert.StartsWith("DefaultProperties.", key, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// 合成导出树单测：派生 / 编译缓存实体（<c>RigVMModel</c>）默认不嵌（<see cref="SnapshotBuildOptions.ExcludeDerivedEntities"/>），
+    /// 关闭选项后可见；同树上的真实语义实体始终保留。
+    /// </summary>
+    [Fact]
+    public void SyntheticDerivedEntity_IsSkipped_UnlessOptionDisabled()
+    {
+        static Dictionary<string, object?> BuildTree(string compileInput, string mouthRotation)
+        {
+            return new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["AssetPath"] = "/Game/Test/CR_Synthetic",
+                ["DefaultProperties"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["MouthRotation"] = mouthRotation,
+                },
+                ["OtherExports"] = new List<object?>
+                {
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["Name"] = "RigVMModel",
+                        ["Properties"] = new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            // 不是二进制兜底叶子（CompileHash 不在 *Hash 契约集合内），属于普通语义变更。
+                            ["CompileHash"] = compileInput,
+                        },
+                    },
+                },
+            };
+        }
+
+        var baseRoot = BuildTree("model-old", "rot-old");
+        var mineRoot = BuildTree("model-new", "rot-new");
+        DiffReport report = DiffEngine.Compare(baseRoot, mineRoot, new DiffOptions());
+        Assert.Equal(2, report.ConciseChanges.Count);
+
+        PresentationBuildResult? excluded = SnapshotBundleBuilder.TryBuild(baseRoot, mineRoot, report);
+        Assert.NotNull(excluded);
+        SnapshotBuildStats stats = excluded!.Stats;
+        Assert.Equal(2, stats.EntityGroups);
+        Assert.Equal(1, stats.SkippedDerived);
+        Assert.Equal("OtherExports[Name=RigVMModel]", Assert.Single(stats.SkippedDerivedKeys));
+        Assert.Equal(1, stats.Entities);
+        List<string> entityKeys = ExtractEntityKeys(excluded.BundleJson);
+        Assert.Equal(new[] { "DefaultProperties.MouthRotation" }, entityKeys);
+        Assert.DoesNotContain("RigVMModel", excluded.BundleJson, StringComparison.Ordinal);
+
+        PresentationBuildResult? included = SnapshotBundleBuilder.TryBuild(
+            baseRoot, mineRoot, report, new SnapshotBuildOptions { ExcludeDerivedEntities = false });
+        Assert.NotNull(included);
+        Assert.Equal(0, included!.Stats.SkippedDerived);
+        Assert.Equal(2, included.Stats.Entities);
+        Assert.Contains("RigVMModel", included.BundleJson, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -348,11 +408,13 @@ public class PresentationSnapshotTests
         Assert.NotNull(capped);
 
         SnapshotBuildStats stats = capped!.Stats;
-        Assert.True(stats.Entities < 9, $"cap={cap} 时应跳过超限实体，实际嵌入 {stats.Entities} 个");
-        Assert.True(stats.SkippedOversize >= 1);
-        Assert.Contains("OtherExports[Name=AnimGraphNode_ControlRig_0]", stats.SkippedOversizeKeys);
-        Assert.DoesNotContain("OtherExports[Name=AnimGraphNode_ControlRig_0]",
-            ExtractEntityKeys(capped.BundleJson));
+        Assert.Equal(4, stats.EntityGroups);
+        // R2 后 concise 只剩 4 个 DefaultProperties 实体；ControlRig 结构体实体超过 cap，其余 3 个小实体保留。
+        Assert.Equal(3, stats.Entities);
+        Assert.True(stats.Entities < stats.EntityGroups);
+        Assert.Equal(1, stats.SkippedOversize);
+        Assert.Equal("DefaultProperties.AnimGraphNode_ControlRig", Assert.Single(stats.SkippedOversizeKeys));
+        Assert.DoesNotContain("DefaultProperties.AnimGraphNode_ControlRig", ExtractEntityKeys(capped.BundleJson));
 
         using JsonDocument bundle = JsonDocument.Parse(capped.BundleJson);
         foreach (JsonElement entity in bundle.RootElement.GetProperty("entities").EnumerateArray())
@@ -361,8 +423,11 @@ public class PresentationSnapshotTests
             Assert.True(treeBytes <= cap, $"实体 {entity.GetProperty("k").GetString()} d = {treeBytes}B 超过 cap {cap}");
         }
 
-        // 小实体（Graphs 快照 126B 量级）仍保留。
-        Assert.Contains("Graphs[Name=ExecuteUbergraph_ABP_10001]", ExtractEntityKeys(capped.BundleJson));
+        // 小实体（DefaultProperties 简单属性 / 自定义属性）仍保留。
+        List<string> keys = ExtractEntityKeys(capped.BundleJson);
+        Assert.Contains("DefaultProperties.MouthRotation", keys);
+        Assert.Contains("DefaultProperties.__CustomProperty_ShoulderLOffset_1837193B4193504B9C83B6B241907C3C", keys);
+        Assert.Contains("DefaultProperties.__CustomProperty_ShoulderROffset_1837193B4193504B9C83B6B241907C3C", keys);
     }
 
     private static List<string> ExtractEntityKeys(string bundleJson)
@@ -459,15 +524,17 @@ public class PresentationSnapshotTests
         Assert.Equal(1, snapshots.GetProperty("v").GetInt32());
         Assert.Equal("gzip+base64", snapshots.GetProperty("encoding").GetString());
         int entityCount = snapshots.GetProperty("entityCount").GetInt32();
-        Assert.Equal(9, entityCount);
+        Assert.Equal(4, entityCount);
 
         string bundleJson = DecodeBundle(snapshots);
         using JsonDocument bundle = JsonDocument.Parse(bundleJson);
         Assert.Equal(1, bundle.RootElement.GetProperty("v").GetInt32());
         Assert.Equal(entityCount, bundle.RootElement.GetProperty("entities").GetArrayLength());
-        Assert.Contains("OtherExports[Name=AnimGraphNode_ControlRig_0]", bundleJson, StringComparison.Ordinal);
+        Assert.Contains("DefaultProperties.AnimGraphNode_ControlRig", bundleJson, StringComparison.Ordinal);
         Assert.Contains("[\"@\",", bundleJson, StringComparison.Ordinal);
         Assert.DoesNotContain("AnimBlueprintExtension", bundleJson, StringComparison.Ordinal);
+        // graphCovered 变更只在完整模式可见，不属于精简快照实体。
+        Assert.DoesNotContain("OtherExports[Name=", bundleJson, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -501,8 +568,15 @@ public class PresentationSnapshotTests
         }
 
         // rawRef 完整性：marked 4 元组 ↔ semantic.concise.changes（CR 走生产链路 SafeParse，与 CLI 输出同一份数据）。
-        // CR_10003 对：812 条 concise 中 1 条 imports 合成行 + 7 条 mine 侧不存在的 Removed 叶子 + 1 条 RigVMModel 派生实体变更 = 803。
-        AssertRawRefIntegrity(root, expectedCoveredChanges: 803);
+        // CR_10003 对：804 条 concise 中 1 条 imports 合成行 + 7 条 mine 侧不存在的 Removed 叶子 +
+        // 1 条 RigVMModel 派生实体变更 = 795（R2 图覆盖规则额外隐藏了 8 条节点引用槽位噪声，不再计入 marked）。
+        AssertRawRefIntegrity(root, expectedCoveredChanges: 795);
+
+        // R2：图覆盖分类在 CR 对里隐藏 8 条 `.Properties.Nodes[...]` 节点引用槽位噪声（812 → 804）。
+        JsonElement semantic = root.GetProperty("semantic");
+        Assert.Equal(8, semantic.GetProperty("categories").GetProperty("graphCovered").GetInt32());
+        Assert.Equal(8, semantic.GetProperty("hidden").GetProperty("graphCovered").GetInt32());
+        Assert.Equal(804, semantic.GetProperty("concise").GetProperty("changes").GetArrayLength());
 
         // 体积增量预算（任务口径 ≤15%；设计目标 CR ≤10KB，见 REPORT 风险记录）。
         double percent = ComputePresentationSizeIncreasePercent(cr.Html, out long deltaBytes, out long baseBytes);
@@ -563,9 +637,9 @@ public class PresentationSnapshotTests
             "--tortoise 报告也应内嵌 presentation（与 --format=html 共用构建链路）");
         Assert.Equal("concise", presentation.GetProperty("rawSource").GetString());
         JsonElement snapshots = presentation.GetProperty("snapshots");
-        Assert.Equal(9, snapshots.GetProperty("entityCount").GetInt32());
+        Assert.Equal(4, snapshots.GetProperty("entityCount").GetInt32());
         using JsonDocument bundle = JsonDocument.Parse(DecodeBundle(snapshots));
-        Assert.Equal(9, bundle.RootElement.GetProperty("entities").GetArrayLength());
+        Assert.Equal(4, bundle.RootElement.GetProperty("entities").GetArrayLength());
     }
 
     // ------------------------------------------------------------------
@@ -671,7 +745,7 @@ public class PresentationSnapshotTests
         Assert.Equal(
             conciseRoot.GetProperty("semantic").GetProperty("changes").GetArrayLength(),
             fullRoot.GetProperty("semantic").GetProperty("changes").GetArrayLength());
-        AssertRawRefIntegrity(fullRoot, expectedCoveredChanges: 46);
+        AssertRawRefIntegrity(fullRoot, expectedCoveredChanges: 7);
     }
 
     // ------------------------------------------------------------------

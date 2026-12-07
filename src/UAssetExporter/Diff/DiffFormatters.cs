@@ -26,6 +26,7 @@ public static class DiffFormatters
         DiffCategory.Serialization,
         DiffCategory.BinaryFallback,
         DiffCategory.DerivedSaveMetadata,
+        DiffCategory.GraphCovered,
     };
 
     /// <summary>
@@ -164,7 +165,7 @@ public static class DiffFormatters
         return counts;
     }
 
-    private static (int Imports, int Serialization, int BinaryFallback, int Derived, int Total) HiddenBreakdown(
+    private static (int Imports, int Serialization, int BinaryFallback, int Derived, int GraphCovered, int Total) HiddenBreakdown(
         DiffReport report)
     {
         var counts = CountHiddenByCategory(report);
@@ -176,13 +177,14 @@ public static class DiffFormatters
             Get(counts, DiffCategory.Serialization),
             Get(counts, DiffCategory.BinaryFallback),
             Get(counts, DiffCategory.DerivedSaveMetadata),
+            Get(counts, DiffCategory.GraphCovered),
             report.HiddenCount);
     }
 
     private static string BuildHiddenNote(DiffReport report)
     {
         var hidden = HiddenBreakdown(report);
-        var parts = new List<string>(4);
+        var parts = new List<string>(5);
         if (hidden.Imports > 0)
             parts.Add($"imports 索引漂移 {hidden.Imports} 条");
         if (hidden.Serialization > 0)
@@ -191,6 +193,8 @@ public static class DiffFormatters
             parts.Add($"二进制兜底 {hidden.BinaryFallback} 条");
         if (hidden.Derived > 0)
             parts.Add($"存档元信息 {hidden.Derived} 条");
+        if (hidden.GraphCovered > 0)
+            parts.Add($"图覆盖 {hidden.GraphCovered} 条");
         var breakdown = parts.Count > 0 ? "（" + string.Join("、", parts) + "）" : string.Empty;
         return $"精简模式：已隐藏 {hidden.Total} 条 UE 序列化机制差异{breakdown}；使用 --diff-mode=full 查看完整列表。";
     }
@@ -507,7 +511,7 @@ public static class DiffFormatters
             foreach (var category in new[]
                      {
                          DiffCategory.Semantic, DiffCategory.Imports, DiffCategory.Serialization,
-                         DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                         DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata, DiffCategory.GraphCovered,
                      })
             {
                 writer.WriteNumber(
@@ -530,6 +534,7 @@ public static class DiffFormatters
             writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.Serialization), hidden.Serialization);
             writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.BinaryFallback), hidden.BinaryFallback);
             writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.DerivedSaveMetadata), hidden.Derived);
+            writer.WriteNumber(DiffCategoryNames.ToJsonName(DiffCategory.GraphCovered), hidden.GraphCovered);
             writer.WriteEndObject();
 
             writer.WriteStartArray("changes");

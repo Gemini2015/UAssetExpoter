@@ -412,7 +412,7 @@ public static class GraphHtmlReport
         foreach (var category in new[]
                  {
                      DiffCategory.Semantic, DiffCategory.Imports, DiffCategory.Serialization,
-                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata, DiffCategory.GraphCovered,
                  })
         {
             categories[DiffCategoryNames.ToJsonName(category)] =
@@ -426,7 +426,7 @@ public static class GraphHtmlReport
         foreach (var category in new[]
                  {
                      DiffCategory.Imports, DiffCategory.Serialization,
-                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                     DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata, DiffCategory.GraphCovered,
                  })
         {
             hidden[DiffCategoryNames.ToJsonName(category)] =

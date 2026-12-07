@@ -262,6 +262,7 @@ internal static class ReportTestUtil
                  {
                      DiffCategory.Imports, DiffCategory.Serialization,
                      DiffCategory.BinaryFallback, DiffCategory.DerivedSaveMetadata,
+                     DiffCategory.GraphCovered,
                  })
         {
             int expected = report.HiddenChanges.Count(entry => entry.Category == category);

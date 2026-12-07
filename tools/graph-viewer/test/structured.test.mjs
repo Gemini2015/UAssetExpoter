@@ -213,6 +213,34 @@ test('buildModel: 完整模式的序列化/二进制兜底行进入派生分类�
   assert.equal(defaultRows.filter((row) => row.t === 'fold').length, model.derivedFolds.length);
 });
 
+test('buildModel: graphCovered（图覆盖）行归入派生分类折叠且不混入主树', () => {
+  const rows = [
+    change('OtherExports[Name=AnimGraphNode_ControlRig_0].Properties.NodeGuid', 'Changed', 'aaa', 'bbb', { category: 'graphCovered' }),
+    change('OtherExports[Name=AnimGraphNode_ControlRig_0].Properties.NodePosX', 'Changed', '-160', '-150'),
+  ];
+  const model = S.buildModel({ rows }, {});
+  assert.equal(model.stats.derived, 1);
+  assert.equal(model.entities.length, 1);
+  const fold = model.derivedFolds.find((item) => item.category === 'graphCovered');
+  assert.ok(fold, 'graphCovered 应生成派生分类折叠');
+  assert.ok(fold.label.includes('图覆盖'), '折叠标签应含分类显示名「图覆盖」：' + fold.label);
+  assert.equal(fold.openByDefault, false, '派生分类折叠默认折叠');
+  const defaultRows = flattenDefaults(model);
+  const foldRow = defaultRows.find((row) => row.t === 'fold' && row.id === 'derived:graphCovered');
+  assert.ok(foldRow, '默认视图应出现 graphCovered 折叠行');
+  assert.equal(foldRow.open, false);
+  // 主树（唯一实体）只含 NodePosX；NodeGuid 只在折叠内，默认不可见
+  const visiblePaths = defaultRows.filter((row) => row.t === 'leaf').map((row) => row.path);
+  assert.ok(visiblePaths.some((path) => path.endsWith('.NodePosX')));
+  assert.ok(!visiblePaths.some((path) => path.endsWith('.NodeGuid')));
+});
+
+test('buildModel: 旧报告无 graphCovered 分类时不受影响', () => {
+  const model = S.buildModel({ rows: [change('DefaultProperties.MouthRotation', 'Removed', '(0, 0, 0, 1)', null)] }, {});
+  assert.equal(model.derivedFolds.length, 0);
+  assert.equal(flattenDefaults(model).filter((row) => row.t === 'fold').length, 0);
+});
+
 test('buildModel: ignored 行单独成「按规则忽略」折叠组，不进入主树', () => {
   const model = S.buildModel({
     rows: [change('OtherExports[Name=AnimGraphNode_ControlRig_0].Properties.NodePosX', 'Changed', '-160', '-150')],

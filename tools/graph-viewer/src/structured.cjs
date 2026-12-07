@@ -22,7 +22,7 @@
   'use strict';
 
   var NAME_KEYS = ['PropertyName', 'PropertyFriendlyName', 'MemberName', 'NodeName', 'DisplayName', 'PinName', 'RowName', 'Title', 'Name'];
-  var DERIVED_CATEGORIES = { serialization: 1, binaryFallback: 1, derivedSaveMetadata: 1 };
+  var DERIVED_CATEGORIES = { serialization: 1, binaryFallback: 1, derivedSaveMetadata: 1, graphCovered: 1 };
   var SECTION_ORDER = ['OtherExports', 'DefaultProperties', 'Graphs', 'Imports', 'Package', 'Components'];
   var REASON_LABELS = {
     extension: '编译缓存/扩展对象',
@@ -834,6 +834,7 @@
         serialization: '序列化簿记（索引/计数等）',
         binaryFallback: '二进制载荷兜底（hash/size）',
         derivedSaveMetadata: '存档元数据（ExportCount 等）',
+        graphCovered: '图覆盖（见 Node Graph）',
         imports: 'Imports 索引漂移'
       };
       derivedFolds.push({

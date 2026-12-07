@@ -28,6 +28,12 @@
   （不影响 `HasChanges`/退出码），HTML 报告与 Node Graph/节点列表默认「只看真实改动」，并按
   `positionOnly / nameOnly / pinMetadataOnly` 分类计数。真实项目语料 23 对可图 diff 资产实测：噪声事实 **58 → 0**、
   纯噪声报告 **5 → 0**，63 条真实改动全部保留。
+- **语义 diff 图覆盖噪声治理（R2）**：语义 diff 里与图 diff 重复的序列化噪声归入新分类 `graphCovered` 并在精简模式隐藏
+  （完整模式仍可见）——图节点/图导出对象（`K2Node_*` / `AnimGraphNode_*` / `AnimState*` / `EdGraph*` /
+  `AnimBlueprintExtension_*` 等）、图导出 `Nodes` 引用列表、`Graphs[...]` 派生统计、`Functions[...]` 导出名尾号漂移。
+  真实项目语料 27 对实测：精简可见语义变更 **9335 → 8809**（隐藏 526 条图覆盖噪声；ABP 79→8、bp_tutorialmanager 70→0、
+  bp_player 74→11），**真实改动误藏 0 条**（GT 110/110），完整模式/退出码/摘要原始计数逐对不变；非蓝图输出不受影响
+  （JSON 仅新增固定分类键 `graphCovered`）。
 - **ABP 动画状态机语义 diff**：导出树新增 `StateMachines` 语义节（状态机名 / EntryState / 状态 / 过渡 from→to /
   过渡规则图节点 / 状态绑定动画节点 / 位置 / ErrorMsg），默认精简模式即可看到状态机与过渡连线的真实变化，
   不再只有 `AnimBlueprintExtension_StateMachine.RawSerialHash`。
@@ -237,6 +243,7 @@ UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--
 | 序列化簿记 | 隐藏 `PathSegmentStartIndex` / `PathSegmentCount`（FPropertyPathSegment 数组下标/长度，由数组位置推导） | 展示 |
 | 二进制兜底 | 隐藏并聚合计数：`RawSerialHash/Size`、`ExtrasHash/Size`、`RawDataHash/Size`、`Payloads.*` | 展示（单独二进制分组） |
 | 存档派生元信息 | 隐藏 `Package.ImportCount/ExportCount/NameCount/RecordedEngineVersion` | 展示 |
+| 图覆盖噪声（R2） | 隐藏 `graphCovered`：图节点/图导出对象、`.Properties.Nodes[...]` 节点引用、`Graphs[...]` 派生统计、`Functions[...]` 尾号漂移（由图 diff/Node Graph 覆盖） | 展示（`category=graphCovered`） |
 | 其余（用户语义） | 全部展示（`Package.ObjectVersion/PackageFlags` 等保守算语义） | 全部展示 |
 
 - **只影响展示，不影响退出码**：只要存在任一未被 `--ignore` 的原始差异，两种模式退出码同为 `1`。
@@ -244,7 +251,9 @@ UAssetExporter diff --base=<path> --mine=<path> [--blueprint-detail=<level>] [--
   `diffMode` / `categories` / `counts.full` / `counts.concise` / `hidden`，每条 change 带 `category` / `noise` 字段。
   > JSON 的 `summary` 恒为**全量口径**（与退出码一致）；默认精简模式下 `changes[]` 为精简投影，
   > 展示条数请用 `counts.concise`。需要全量 changes 列表时加 `--diff-mode=full`。
-- 实测 ABP_10001 旧版本→新版本：完整 278 条 → 精简 79 条（隐藏 200 条 = imports 57 + 序列化簿记 48 + 二进制兜底 92 + 存档元信息 3）。
+  > `categories` / `hidden` 固定包含全部 6 个分类键（含 R2 新增的 `graphCovered`，值为 0 也输出），属语义合约增量。
+- 实测 ABP_10001 旧版本→新版本：完整 278 条 → 精简 8 条（隐藏 271 条 = imports 57 + 序列化簿记 48 + 二进制兜底 92
+  + 存档元信息 3 + 图覆盖 71）。
 - 判定原则「宁可保守」：不确定的字段一律按语义保留；规则可通过代码里的 `ConciseDiffRules` 配置。
 
 #### 忽略规则的路径语法
@@ -326,9 +335,9 @@ UAssetExporter diff --base=ABP_old.uasset --mine=ABP_new.uasset --format=html --
 # Debug 编译
 dotnet build src/UAssetExporter/UAssetExporter.csproj
 
-# 运行测试（xUnit，223 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
+# 运行测试（xUnit，257 用例：确定性、已知差异、盲区篡改检测、CLI 退出码/Tortoise 模式、
 # 蓝图图提取/图 diff/HTML 报告、图 diff 噪声分类（引用解析/ExportName/GUID 漂移/值归一化）、
-# ABP 动画状态机、CR 安全解析等价性、精简/完整模式、
+# 语义 diff 图覆盖分类（graphCovered）、ABP 动画状态机、CR 安全解析等价性、精简/完整模式、
 # 结构化双栏/快照 presentation/平铺两栏兼容、SearchableNamesMap 容错、InstancedStruct 解码等）
 dotnet test tests/UAssetExporter.Tests/UAssetExporter.Tests.csproj
 
@@ -341,7 +350,7 @@ publish.bat
 
 `publish.bat` 会执行自包含 Release 编译，并把**产物、README、`注册TortoiseDiff.bat`（双击注册脚本）**
 一起打包为 `publish/UAssetExporter-v<版本号>.zip`；版本号取自 `UAssetExporter.csproj` 的 `<Version>`
-（当前为 `2.1.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
+（当前为 `2.2.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
 以后每次发布都会自动包含该注册脚本。
 
 测试语料在 `tests/fixtures/`（UE 模板演示资产，来源见 `tests/README.md`）；全量冒烟脚本见

@@ -17,6 +17,17 @@ namespace UAssetExporter.Diff;
 /// <item><b>存档派生元信息</b>：<c>Package.ImportCount/ExportCount/NameCount/RecordedEngineVersion</c>
 ///       由资产内容与编辑环境推导（重新保存即变化），不是资产语义（<see cref="DerivedPackageKeys"/>）。
 ///       注意 <c>Package.ObjectVersion/ObjectVersionUE5/PackageFlags</c> 仍算语义（可能代表引擎升级，保守保留）。</item>
+/// <item><b>图覆盖</b>：蓝图 / 动画蓝图的 node graph 已覆盖的派生噪声（分类见 <see cref="DiffCategory.GraphCovered"/>）：
+///       <list type="bullet">
+///       <item>图节点的导出对象重建/重命名（<c>OtherExports[Name=K2Node_*/AnimGraphNode_*/...]</c>，
+///             <see cref="GraphNodeExportPrefixes"/>）；</item>
+///       <item>图派生统计（<c>Graphs[...].NodeCount/FunctionFlags/Type</c> 等，<see cref="GraphSectionPrefixes"/>）；</item>
+///       <item>图导出上的节点引用列表（<c>OtherExports[Name=AnimGraph].Properties.Nodes[...]</c>，
+///             <see cref="GraphNodeListPathFragment"/>）；</item>
+///       <item><c>Functions[...]</c> 导出名只差末尾 <c>_&lt;数字&gt;</c> 槽位的重命名（重存导致的槽位漂移，
+///             <see cref="ClassifyFunctionsSlotNoise"/>）；归一化后仍不同则是真实函数重命名，保留为语义。</item>
+///       </list>
+///       这些差异在图 diff / Node Graph 中已有更准确的呈现，语义 diff 只做去重展示（不改变 HasChanges/退出码）。</item>
 /// </list>
 /// </summary>
 public sealed class ConciseDiffRules
@@ -52,4 +63,36 @@ public sealed class ConciseDiffRules
 
     /// <summary>是否把二进制载荷兜底差异（<see cref="DiffEntry.IsBinary"/>）归为噪声并在精简模式隐藏。</summary>
     public bool ClassifyPayloadsAsNoise { get; init; } = true;
+
+    /// <summary>
+    /// 「图节点导出对象」的名字前缀（区分大小写；<c>OtherExports</c> / <c>Exports</c> 列表元素的
+    /// <c>Name</c> 部分）。这些导出是蓝图 node graph 的节点对象：重存会整体重建/重命名，属于图 diff 已覆盖的噪声。
+    /// 默认：K2Node_ / AnimGraphNode_ / AnimState / AnimGraph / EdGraph / EdGraphNode / AnimationGraph /
+    /// AnimationState / AnimBlueprintExtension_。
+    /// </summary>
+    public IReadOnlyCollection<string> GraphNodeExportPrefixes { get; init; } =
+        new[]
+        {
+            "K2Node_", "AnimGraphNode_", "AnimState", "AnimGraph", "EdGraph", "EdGraphNode",
+            "AnimationGraph", "AnimationState", "AnimBlueprintExtension_",
+        };
+
+    /// <summary>
+    /// 「图派生统计」路径前缀（区分大小写）：命中即图覆盖。默认 <c>Graphs[</c>（Graphs 身份列表下的
+    /// <c>NodeCount/FunctionFlags/Type</c> 等由图内容推导）。
+    /// </summary>
+    public IReadOnlyCollection<string> GraphSectionPrefixes { get; init; } = new[] { "Graphs[" };
+
+    /// <summary>
+    /// 图导出上的「节点引用列表」路径片段（区分大小写）：路径包含该片段即图覆盖
+    /// （<c>OtherExports[Name=AnimGraph].Properties.Nodes[...]</c> 之类由节点集合推导的引用列表）。
+    /// 设为 null 或空串可关闭该规则。
+    /// </summary>
+    public string? GraphNodeListPathFragment { get; init; } = ".Properties.Nodes[";
+
+    /// <summary>
+    /// 是否把 <c>Functions[...]</c> 的「导出名尾号槽位漂移」归为图覆盖：base/mine 均为字符串且去掉末尾
+    /// <c>_\d+</c> 后相等（重存把 <c>..._13</c> 排成 <c>..._6</c>）；归一化后不等则是真实函数重命名，保持语义。
+    /// </summary>
+    public bool ClassifyFunctionsSlotNoise { get; init; } = true;
 }

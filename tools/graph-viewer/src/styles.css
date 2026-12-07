@@ -481,8 +481,6 @@ mark.st-hit { background: rgba(210, 153, 34, .35); color: #ffe3a8; border-radius
 .chip.chip-removed { color: var(--removed); border-color: #5a2a27; }
 .chip.chip-moved { color: var(--changed); border-color: #514216; }
 .chip.chip-prop { color: #a371f7; border-color: #3d2c5c; }
-.chip.chip-pin { color: var(--pin); border-color: #1d4a4e; }
-.chip.chip-link { color: var(--link); border-color: #4d3115; }
 
 /* ---------- 明细面板 ---------- */
 .detail-empty { color: var(--text-mute); font-size: 12px; line-height: 1.7; }
@@ -545,7 +543,7 @@ mark.st-hit { background: rgba(210, 153, 34, .35); color: #ffe3a8; border-radius
 }
 .canvas-placeholder b { color: var(--text-dim); }
 .edge { fill: none; stroke: #3a4756; stroke-width: 1.2; }
-.edge-base.edge-removed, .edge-removed { stroke: rgba(248, 81, 73, .85); stroke-width: 1.6; }
+.edge-removed { stroke: rgba(248, 81, 73, .85); stroke-width: 1.6; }
 .edge-added { stroke: rgba(63, 185, 80, .9); stroke-width: 1.6; }
 .edge.dim { stroke-opacity: .18; }
 .edge.selected { stroke: #e3b341; stroke-width: 2; }
