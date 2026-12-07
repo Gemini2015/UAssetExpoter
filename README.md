@@ -109,6 +109,10 @@
 连线按匹配后逻辑身份比较；节点列表与 Node Graph 默认「只看真实改动」，噪声项折叠并显示「已隐藏 N 处噪声」，
 概览卡片显示「真实改动 Y / 噪声 Z」。纯噪声（仅内部命名/引脚显示元数据变化）在图 diff 层面不计入
 `HasChanges`，因此也不影响依赖图 diff 的退出码（语义 diff 仍按原口径判定）。
+
+Node Graph 的「函数图」下拉会按过滤开关自动收起无变化图：默认（「只看真实改动」开）只列出有真实改动的图，
+勾选「只看变更」可把仅有噪声变化的图也列出来；当前查看的图被过滤时自动切到第一个有变更的图，
+下拉旁显示「已隐藏 N 个无变化图」；深链接 `#level3:<图序号>` 指向的无变化图会以「（筛选外）」保留，便于自动化截图。
 详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
 
 ![概览：语义与图差异 dashboard](docs/images/blueprint-graph-diff-overview.png)
@@ -350,7 +354,7 @@ publish.bat
 
 `publish.bat` 会执行自包含 Release 编译，并把**产物、README、`注册TortoiseDiff.bat`（双击注册脚本）**
 一起打包为 `publish/UAssetExporter-v<版本号>.zip`；版本号取自 `UAssetExporter.csproj` 的 `<Version>`
-（当前为 `2.2.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
+（当前为 `2.3.0`），同时写入 exe 的程序集/文件版本。发版前只需改 csproj 里的 `<Version>`，zip 名会自动跟着变；
 以后每次发布都会自动包含该注册脚本。
 
 测试语料在 `tests/fixtures/`（UE 模板演示资产，来源见 `tests/README.md`）；全量冒烟脚本见
@@ -418,7 +422,7 @@ src/UAssetExporter/
 │                              #   + SearchableNamesTolerantAsset（UAssetAPI SearchableNamesMap 缺陷容错）
 ├── Presentation/              # S1 结构化快照（被改动对象完整子树 → gzip+base64，供「展开完整对象」）
 ├── BlueprintGraph/            # 蓝图/动画图数据静态解码（Extras/pin/连线）、图语义 diff、噪声治理（R1）、HTML 报告渲染
-├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入；预算 ≤170KB）
+├── Resources/GraphViewer/     # HTML 报告内嵌 viewer 资源（压缩产物，随程序集嵌入）
 └── DiffToolFinder.cs / TortoiseDiffSetup.cs   # 外部 GUI diff 工具与 Tortoise 注册
 tools/graph-viewer/            # HTML 报告前端可读源码（app.js / structured.cjs / diff.js / styles / 模板）
                                # + terser/csso 压缩脚本（改 UI 时改这里）

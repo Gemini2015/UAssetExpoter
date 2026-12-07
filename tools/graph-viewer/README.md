@@ -55,6 +55,6 @@ dotnet test tests/UAssetExporter.Tests -c Release
 - 深链接（截图/自动化）：`#semantic[:kind][:concise|full][:query]`（如 `#semantic:changed:full`、`#semantic:binary`、
   `#semantic:all:full:Imports%5B116%5D`）；结构化视图专属：`#semantic:struct`、`#semantic:flat`、
   `#semantic:struct:entity:<urlencoded entityKey>`（自动展开该实体快照）。
-- 前端纯函数单测：`cd tools/graph-viewer && node --test test/structured.test.mjs`（19 用例）。
-- 压缩后资源总体积预算 **≤170KB**（用户确认上调；当前 166,367B = app.js 107.8KB + diff.js 19.2KB +
-  styles.css 31.6KB + 模板 7.8KB）。
+- 前端纯函数单测：`cd tools/graph-viewer && node --test`（diff/structured 全部用例，当前 48 个）。
+- 压缩后资源体积**不设硬上限**（用户确认）：`npm run minify` 后记录四个文件实测大小即可
+  （当前约 172KB = app.js 111.6KB + diff.js 21.6KB + styles.css 30.9KB + 模板 8.0KB）。

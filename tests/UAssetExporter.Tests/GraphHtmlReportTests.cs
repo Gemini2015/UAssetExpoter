@@ -10,15 +10,12 @@ namespace UAssetExporter.Tests;
 /// <summary>
 /// Round-3 HTML 报告（v3）回归测试（IMPL-CONTRACT §2 / §4）：真实夹具 → 提取 → 图 diff → Render。
 /// 断言：四个 tab、内嵌完整语义 diff（semantic.changes/counts 与 DiffReport 一致）、无外部 http(s) 引用、
-/// 非蓝图/空图降级文案、交互 DOM 标记、资源与报告体积预算。
+/// 非蓝图/空图降级文案、交互 DOM 标记、报告体积预算与内嵌资源完整性。
 /// </summary>
 public class GraphHtmlReportTests
 {
     /// <summary>典型报告宽容上限（T12 目标 ≤550KB；xUnit 侧按 600KB 软断言，实际值写入测试输出/T13 报告）。</summary>
     private const double MaxReportBytes = 600 * 1024;
-
-    /// <summary>契约 §2.4 硬指标：Resources/GraphViewer 下 JS+CSS+模板总字节 ≤170KB（用户确认：结构化双栏 + S1 快照前端使原 130KB 上限上调到 170KB）。</summary>
-    private const long MaxResourceBundleBytes = 170_000;
 
     private readonly ITestOutputHelper _output;
 
@@ -457,7 +454,7 @@ public class GraphHtmlReportTests
     }
 
     [Fact]
-    public void Render_ResourceBundle_StaysUnderSizeBudget()
+    public void Render_ResourceBundle_IsNotEmpty()
     {
         string directory = TestPaths.GraphViewerResourcesDir;
         string[] files = ["app.js", "diff.js", "styles.css", "report-template.html"];
@@ -472,11 +469,8 @@ public class GraphHtmlReportTests
             total += info.Length;
         }
 
-        _output.WriteLine($"Resources/GraphViewer 4 个资源总字节: {total}（上限 {MaxResourceBundleBytes}）");
-        Assert.True(total <= MaxResourceBundleBytes,
-            $"Resources/GraphViewer 下 app.js+diff.js+styles.css+report-template.html 总计应 ≤170000B（结构化双栏 + S1 快照前端），实际 {total}B");
-
-        // 压缩后资源仍应包含可运行前端脚本量级（防止资源被误清空但断言仍通过）。
+        _output.WriteLine($"Resources/GraphViewer 4 个资源总字节: {total}");
+        // 用户已确认：前端资源不设体积上限。这里仅保留下限，防止资源被误清空/压缩脚本失效。
         Assert.True(total > 50_000, $"内嵌资源总字节明显偏小（压缩后仍应有前端脚本），实际 {total}B");
     }
 

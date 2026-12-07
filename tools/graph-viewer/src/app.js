@@ -200,6 +200,7 @@
     l2: { graph: 'all', filter: 'all', hideUnchanged: true, query: '', collapsed: {}, selection: null },
     l3: {
       graph: 0, mode: 'side', onlyChanged: false, query: '',
+      hiddenGraphCount: 0, pinnedGraph: null,
       selection: null, detailOpen: false,
       view: null, panels: [], fitBoxes: [], layouts: null,
       changeList: [], changeIdx: -1, matches: [], matchIdx: 0,
@@ -223,7 +224,7 @@
       'semViewToggle', 'semOnlyChanged', 'semStructWrap', 'semStructList', 'semFlatWrap',
       'graphSelect2', 'filter2', 'hideUnchanged2', 'search2', 'blindspot2', 'realOnly2', 'realNote2', 'listHead', 'listScroll', 'detail2',
       'graphSelect3', 'modeToggle', 'onlyChanged3', 'realOnly3', 'realNote3', 'prevChange', 'nextChange', 'changeIdx',
-      'focusChanges', 'fitView', 'zoomOut', 'zoomIn', 'zoomLabel', 'search3', 'graphNote', 'toggleDetail3',
+      'focusChanges', 'fitView', 'zoomOut', 'zoomIn', 'zoomLabel', 'search3', 'graphNote', 'graphListNote3', 'toggleDetail3',
       'graphBody', 'graphStage', 'detail3', 'legend3',
       'engineInfo', 'footerMatch', 'footerWarn', 'bootError', 'toast'
     ].forEach(function (id) { els[id] = $(id); });
@@ -337,6 +338,8 @@
       state.l2.graph = arg;
     } else if (tab === 'level3' && /^\d+$/.test(arg) && state.diff.graphs[Number(arg)]) {
       state.l3.graph = Number(arg);
+      // 深链接目标即使被「只看变更 / 只看真实改动」过滤掉，也保留一个「筛选外」选项并显示（用户手动交互后解除）。
+      state.l3.pinnedGraph = Number(arg);
     }
     return tab;
   }
@@ -690,7 +693,9 @@
 
   function setOnlyReal(value) {
     state.onlyReal = !!value;
+    state.l3.pinnedGraph = null;
     try { window.localStorage.setItem(REAL_KEY, state.onlyReal ? '1' : '0'); } catch (err) { /* 忽略 */ }
+    refreshGraphSelect3();
     if (state.tab === 'level2') renderLevel2();
     else if (state.tab === 'level3') { state.l3.view = null; renderLevel3(); }
   }
@@ -1808,23 +1813,84 @@
       select2.appendChild(option);
     });
     select2.value = state.l2.graph;
+    refreshGraphSelect3();
+  }
 
+  /**
+   * Node Graph「函数图」下拉：按「只看变更 / 只看真实改动」过滤无变化图。
+   * - 当前图仍可见：保持选择；
+   * - 当前图被过滤：自动切到第一个可见图（重置视图/选中/变更索引）；
+   * - 全部被过滤：占位项 + state.l3.graph=-1，图区显示筛选空态；
+   * - 深链接目标（pinnedGraph）即使被过滤也保留「（筛选外）」选项。
+   */
+  function refreshGraphSelect3() {
+    var diff = state.diff;
     var select3 = els.graphSelect3;
-    clear(select3);
-    if (!diff.graphs.length) {
-      var none = document.createElement('option');
-      none.value = '-1';
-      none.textContent = '（无图数据）';
-      select3.appendChild(none);
+    if (!diff || !select3) return;
+    var onlyReal = !!state.onlyReal;
+    var onlyChanged = !!state.l3.onlyChanged;
+    var filterActive = onlyReal || onlyChanged;
+    var result = DIFF.visibleGraphIndices(diff.graphs, { onlyReal: onlyReal, onlyChanged: onlyChanged });
+    var visible = result.indices.slice();
+    var visibleSet = {};
+    visible.forEach(function (idx) { visibleSet[idx] = true; });
+
+    var pinned = state.l3.pinnedGraph;
+    var pinnedHidden = pinned !== null && pinned !== undefined && diff.graphs[pinned] && !visibleSet[pinned];
+    if (pinnedHidden) {
+      visible.push(pinned);
+      visible.sort(function (a, b) { return a - b; });
     }
-    diff.graphs.forEach(function (gd, idx) {
+
+    clear(select3);
+    visible.forEach(function (idx) {
+      var gd = diff.graphs[idx];
       var prefix = gd.status === 'added' ? '[新增图] ' : (gd.status === 'removed' ? '[删除图] ' : '');
       var option = document.createElement('option');
       option.value = String(idx);
-      option.textContent = prefix + gd.name + '  · 节点 ' + gd.stats.nodesBase + '→' + gd.stats.nodesMine;
+      option.textContent = prefix + gd.name + ' · 节点 ' + gd.stats.nodesBase + '→' + gd.stats.nodesMine +
+        (pinnedHidden && idx === pinned ? '（筛选外）' : '');
       select3.appendChild(option);
     });
+
+    var currentListed = !!visibleSet[state.l3.graph] || (pinnedHidden && state.l3.graph === pinned);
+    if (!visible.length) {
+      var none = document.createElement('option');
+      none.value = '-1';
+      none.textContent = diff.graphs.length === 0
+        ? '（无图数据）'
+        : '（当前筛选下没有有变更的函数图，共 ' + diff.graphs.length + ' 个）';
+      select3.appendChild(none);
+      state.l3.graph = -1;
+    } else if (!currentListed) {
+      state.l3.graph = visible[0];
+      state.l3.selection = null;
+      state.l3.changeIdx = -1;
+      state.l3.view = null;
+      state.l3.matches = [];
+      state.l3.pinnedGraph = null;
+    }
     select3.value = String(state.l3.graph);
+    state.l3.hiddenGraphCount = result.hidden;
+    if (els.graphListNote3) {
+      if (!visible.length) {
+        els.graphListNote3.textContent = '（已隐藏全部 ' + diff.graphs.length + ' 个无变化图，可关闭过滤查看）';
+      } else if (filterActive && result.hidden > 0) {
+        els.graphListNote3.textContent = '（已隐藏 ' + result.hidden + ' 个无变化图）';
+      } else {
+        els.graphListNote3.textContent = '';
+      }
+    }
+  }
+
+  /** 有图数据但被「只看变更 / 只看真实改动」全部过滤时的空态文案。 */
+  function describeFilteredGraphs() {
+    var total = state.diff.graphs.length;
+    var reason = state.onlyReal
+      ? '有真实改动的函数图'
+      : '有变更的函数图';
+    return '当前筛选下没有' + reason + '：共 ' + total + ' 个函数图均无' +
+      (state.onlyReal ? '真实' : '') + '变化。取消勾选「只看真实改动」或「只看变更」可查看全部函数图。';
   }
 
   function graphChangeCount(s) {
@@ -2888,7 +2954,8 @@
     state.l3.layouts = null;
     if (!graph) {
       stage.classList.add('empty-stage');
-      stage.appendChild(buildPlaceholder(describeNoGraphData()));
+      var filteredOut = state.diff.graphs.length > 0 && (state.onlyReal || state.l3.onlyChanged);
+      stage.appendChild(buildPlaceholder(filteredOut ? describeFilteredGraphs() : describeNoGraphData()));
       state.l3.changeList = [];
       state.l3.changeIdx = -1;
       updateChangeLabel();
@@ -3181,11 +3248,15 @@
 
     // Node Graph
     els.graphSelect3.addEventListener('change', function () {
-      state.l3.graph = num(els.graphSelect3.value, 0);
+      var idx = num(els.graphSelect3.value, -1);
+      if (idx < 0) return;
+      state.l3.graph = idx;
+      state.l3.pinnedGraph = null;
       state.l3.selection = null;
       state.l3.changeIdx = -1;
       state.l3.view = null;
       state.l3.matches = [];
+      refreshGraphSelect3(); // 清除「筛选外」残留选项
       renderLevel3();
     });
     els.modeToggle.addEventListener('click', function (event) {
@@ -3197,7 +3268,9 @@
     });
     els.onlyChanged3.addEventListener('change', function () {
       state.l3.onlyChanged = els.onlyChanged3.checked;
+      state.l3.pinnedGraph = null;
       state.l3.view = null;
+      refreshGraphSelect3();
       renderLevel3();
     });
     els.zoomIn.addEventListener('click', function () { zoomGraph(1.2); });

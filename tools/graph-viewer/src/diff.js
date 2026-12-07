@@ -1153,10 +1153,67 @@
     };
   }
 
+  /* ------------------------------------------------------------------ */
+  /* 图列表过滤（Node Graph 档 3）                                        */
+  /* 按「只看真实改动 / 只看变更」筛函数图；纯函数，供 app.js 与单测复用。    */
+  /* ------------------------------------------------------------------ */
+
+  /** 整图新增/删除属于图级真实事件（即使 0 节点也要保留，避免“新加了空图”被隐藏）。 */
+  function isGraphLevelChange(status) {
+    return status === 'added' || status === 'removed';
+  }
+
+  /** 图内“任意变更”计数（含噪声；与档 2 的 · 变更 N 口径一致）。 */
+  function graphAnyChangeCount(stats, status) {
+    var s = isObj(stats) ? stats : {};
+    var count = num(s.nodesAdded) + num(s.nodesRemoved) + num(s.nodesChanged) +
+      num(s.pinsAdded) + num(s.pinsRemoved) + num(s.pinsChanged) +
+      num(s.linksAdded) + num(s.linksRemoved);
+    return isGraphLevelChange(status) ? Math.max(1, count) : count;
+  }
+
+  /** 图内“真实改动”计数（排除噪声；nodesMeaningful 已剔除 noise-only 节点）。 */
+  function graphMeaningfulChangeCount(stats, status) {
+    var s = isObj(stats) ? stats : {};
+    var count = num(s.nodesAdded) + num(s.nodesRemoved) + num(s.nodesMeaningful) +
+      num(s.pinsAdded) + num(s.pinsRemoved) + num(s.pinsChanged) +
+      num(s.linksAdded) + num(s.linksRemoved);
+    return isGraphLevelChange(status) ? Math.max(1, count) : count;
+  }
+
+  /**
+   * 按过滤开关计算可见图下标（原顺序）：
+   * - 只看真实改动（onlyReal）：只保留有真实改动的图；
+   * - 只看变更（onlyChanged）：只保留有任何变更（含噪声）的图；
+   * - 两者都开：取交集（真实改动）；都关：全部图。
+   */
+  function visibleGraphIndices(graphs, opts) {
+    var list = asArr(graphs);
+    var onlyReal = !!(opts && opts.onlyReal);
+    var onlyChanged = !!(opts && opts.onlyChanged);
+    var indices = [];
+    if (!onlyReal && !onlyChanged) {
+      for (var i = 0; i < list.length; i++) indices.push(i);
+      return { indices: indices, hidden: 0 };
+    }
+    for (var j = 0; j < list.length; j++) {
+      var gd = isObj(list[j]) ? list[j] : {};
+      var ok = true;
+      if (onlyReal) ok = graphMeaningfulChangeCount(gd.stats, gd.status) > 0;
+      if (ok && onlyChanged) ok = graphAnyChangeCount(gd.stats, gd.status) > 0;
+      if (ok) indices.push(j);
+    }
+    return { indices: indices, hidden: list.length - indices.length };
+  }
+
   return {
     VERSION: ENGINE_VERSION,
     diffAssets: diffAssets,
     diffGraphPair: diffGraphPair,
+    // 图列表过滤（Node Graph「函数图」下拉）
+    graphAnyChangeCount: graphAnyChangeCount,
+    graphMeaningfulChangeCount: graphMeaningfulChangeCount,
+    visibleGraphIndices: visibleGraphIndices,
     // 暴露给测试 / UI 的辅助函数
     internals: {
       matchNodes: matchNodes,
@@ -1166,7 +1223,10 @@
       pinIdentity: pinIdentity,
       normPinValue: normPinValue,
       nodeTitle: nodeTitle,
-      summarizePin: summarizePin
+      summarizePin: summarizePin,
+      graphAnyChangeCount: graphAnyChangeCount,
+      graphMeaningfulChangeCount: graphMeaningfulChangeCount,
+      visibleGraphIndices: visibleGraphIndices
     }
   };
 });

@@ -140,6 +140,7 @@ UAssetExporter diff --base=old.uasset --mine=new.uasset --tortoise
 | 上一处 / 下一处变更 | `[` / `]`（按钮显示 `i/N`） |
 | 节点搜索 | `/`（Enter 定位） |
 | 只看真实改动（节点列表 / Node Graph，默认开启） | 工具栏开关；关闭后显示噪声项并标注原因；选择本地记忆 |
+| 「函数图」下拉过滤（Node Graph） | 随「只看变更 / 只看真实改动」收起无变化图；当前图被隐藏自动切到第一个有变更图；下拉旁显示「已隐藏 N 个无变化图」；深链接目标以「（筛选外）」保留 |
 | 清除选中 | `Esc` |
 | 语义 diff 搜索 / 类别过滤 / 复制路径 | 页面控件 |
 
@@ -222,7 +223,7 @@ ABP 0.8ms / CR 5.5ms）；报告体积 ABP 约 1.17MB（含全部动画节点图
 | `src/UAssetExporter/Diff/` | 对象树 diff、精简/完整分类（`ConciseDiffRules/DiffClassification`）、格式化器 |
 | `src/UAssetExporter/Presentation/` | S1 结构化快照构建（`SnapshotBundleBuilder`/`ExportTreeNavigator`/`ReportValueFormatter`） |
 | `src/UAssetExporter/BlueprintGraph/Render/GraphHtmlReport.cs` | HTML 报告生成入口（内嵌 JSON：完整语义 changes + 双模式计数 + 图文档 + 结构化快照 + 摘要） |
-| `src/UAssetExporter/Resources/GraphViewer/` | 内嵌 viewer 资源（压缩产物：模板/JS/CSS，含结构化双栏/平铺两栏/图视图；预算 ≤170KB） |
+| `src/UAssetExporter/Resources/GraphViewer/` | 内嵌 viewer 资源（压缩产物：模板/JS/CSS，含结构化双栏/平铺两栏/图视图；不设体积硬上限） |
 | `src/UAssetExporter/TortoiseDiffSetup.cs` | Tortoise diff viewer 注册（`--tortoise` 命令） |
 | `tools/graph-viewer/` | viewer **可读源码**（`app.js`/`structured.cjs`/`diff.js`） + terser/csso 压缩脚本（改 UI 时改这里） |
 | `tests/UAssetExporter.Tests/Graph*Tests.cs`、`AnimGraphTests.cs`、`DiffModeTests.cs`、`PresentationSnapshotTests.cs` | 图提取/图 diff/HTML/ABP/精简模式/S1 快照回归测试 |

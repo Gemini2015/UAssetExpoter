@@ -142,7 +142,7 @@ Debug 版导出器导出到 `artifacts/tmp/smoke/`，单个失败不中断，最
 
 - `dotnet test tests\UAssetExporter.Tests\UAssetExporter.Tests.csproj --nologo -v q`：
   **188 通过 / 0 失败 / 0 跳过**（174 基线 + 14 新增：S1 快照 schema/rawRef/噪声/确定性/CLI 接线；
-  资源预算用例已按用户确认上调至 170,000B，实测 166,367B）。
+  资源用例已改为仅校验资源非空/可运行（用户确认：前端资源不设体积上限））。
 - 前端纯函数单测：`cd tools/graph-viewer && node --test test/structured.test.mjs` —— **19/19 通过**。
 - 真实语料端到端（相邻两个版本，内部项目真实语料；`--format=html`）：
   - ABP_10001：默认结构化双栏（126 行 / 11 实体组，默认激活 semantic tab）；`presentation` 9 实体 /

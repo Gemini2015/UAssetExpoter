@@ -439,3 +439,62 @@ test('旧报告数据形状兼容：缺失可选字段不抛异常且噪声为 0
     assert.equal(typeof result.stats[key], 'number');
   }
 });
+
+/* ------------------------------------------------------------------ */
+/* 6. Node Graph「函数图」列表过滤：graphAnyChangeCount /                  */
+/*    graphMeaningfulChangeCount / visibleGraphIndices                 */
+/* ------------------------------------------------------------------ */
+
+const FILTER_DIFF = loadCommonJs();
+
+test('图变更计数：只看变更含噪声，只看真实改动排除噪声', () => {
+  const noiseOnly = { nodesChanged: 1, nodesMeaningful: 0, noise: { positionOnly: 1, total: 1 } };
+  assert.equal(FILTER_DIFF.graphAnyChangeCount(noiseOnly, 'matched'), 1);
+  assert.equal(FILTER_DIFF.graphMeaningfulChangeCount(noiseOnly, 'matched'), 0);
+
+  const realOnly = { nodesAdded: 1, nodesMeaningful: 2, pinsAdded: 1, linksRemoved: 1 };
+  assert.ok(FILTER_DIFF.graphAnyChangeCount(realOnly, 'matched') > 0);
+  assert.ok(FILTER_DIFF.graphMeaningfulChangeCount(realOnly, 'matched') > 0);
+  assert.equal(FILTER_DIFF.graphMeaningfulChangeCount(realOnly, 'matched'), 5);
+});
+
+test('整图新增/删除即使 0 节点也算变化（图级事件不被隐藏）', () => {
+  assert.ok(FILTER_DIFF.graphAnyChangeCount({}, 'added') >= 1);
+  assert.ok(FILTER_DIFF.graphMeaningfulChangeCount({}, 'removed') >= 1);
+});
+
+test('缺失 stats / status 时防御为 0', () => {
+  assert.equal(FILTER_DIFF.graphAnyChangeCount(undefined, undefined), 0);
+  assert.equal(FILTER_DIFF.graphMeaningfulChangeCount(null, null), 0);
+});
+
+test('visibleGraphIndices：四种开关组合的可见图与隐藏数', () => {
+  const graphs = [
+    { status: 'matched', stats: { nodesChanged: 1, nodesMeaningful: 0 } }, // 仅噪声
+    { status: 'matched', stats: { nodesAdded: 1, nodesMeaningful: 2 } },   // 真实改动
+    { status: 'added', stats: {} }                                         // 整图新增（0 节点）
+  ];
+
+  const none = FILTER_DIFF.visibleGraphIndices(graphs, { onlyReal: false, onlyChanged: false });
+  assert.deepEqual(Array.from(none.indices), [0, 1, 2]);
+  assert.equal(none.hidden, 0);
+
+  const onlyReal = FILTER_DIFF.visibleGraphIndices(graphs, { onlyReal: true, onlyChanged: false });
+  assert.deepEqual(Array.from(onlyReal.indices), [1, 2]);
+  assert.equal(onlyReal.hidden, 1);
+
+  const onlyChanged = FILTER_DIFF.visibleGraphIndices(graphs, { onlyReal: false, onlyChanged: true });
+  assert.deepEqual(Array.from(onlyChanged.indices), [0, 1, 2]);
+  assert.equal(onlyChanged.hidden, 0);
+
+  const both = FILTER_DIFF.visibleGraphIndices(graphs, { onlyReal: true, onlyChanged: true });
+  assert.deepEqual(Array.from(both.indices), [1, 2]);
+  assert.equal(both.hidden, 1);
+});
+
+test('图列表过滤辅助函数在 internals 与模块顶层均可访问', () => {
+  for (const fn of ['graphAnyChangeCount', 'graphMeaningfulChangeCount', 'visibleGraphIndices']) {
+    assert.equal(typeof FILTER_DIFF[fn], 'function');
+    assert.equal(typeof FILTER_DIFF.internals[fn], 'function');
+  }
+});
