@@ -115,6 +115,9 @@ Node Graph 的「函数图」下拉会按过滤开关自动收起无变化图：
 下拉旁显示「已隐藏 N 个无变化图」；深链接 `#level3:<图序号>` 指向的无变化图会以「（筛选外）」保留，便于自动化截图。
 详见 [docs/blueprint-graph-diff.md](docs/blueprint-graph-diff.md)。
 
+> 本节截图使用脱敏后的演示数据：内容路径统一为 `/Game/Demo/...`，资产名替换为
+> `BP_Sample_Player` / `ABP_Sample_Anim` / `CR_Sample_Rig`，不代表真实工程目录结构与命名。
+
 ![概览：语义与图差异 dashboard](docs/images/blueprint-graph-diff-overview.png)
 
 ![Node Graph diff：默认聚焦变更，显示连线变动与明细](docs/images/blueprint-graph-diff-level3.png)
@@ -132,7 +135,7 @@ Node Graph 的「函数图」下拉会按过滤开关自动收起无变化图：
 ABP_10001 旧版本→新版本 实测：79 条变更 → **126 行结构化视图 / 11 个实体组**（默认可见行数），
 ControlRig 自定义 pin、变量读取节点、MouthRotation 删除按对象层级一眼可见：
 
-![结构化双栏：ABP_10001 默认视图（左 base / 右 mine，逐行对齐）](docs/images/structured-two-pane.png)
+![结构化双栏：默认视图（左 base / 右 mine，逐行对齐）](docs/images/structured-two-pane.png)
 
 「展开完整对象」后可见完整对象结构与灰色未变上下文（下图为关闭「只看变更」时）：
 
@@ -140,7 +143,7 @@ ControlRig 自定义 pin、变量读取节点、MouthRotation 删除按对象层
 
 CR_10001 同样默认结构化双栏（匿名 RigVM pin 内部导出折叠成 `◇` 组，变量/节点/连线可读）：
 
-![结构化双栏：CR_10001（匿名 RigVM pin 折叠、变量/节点/连线可读）](docs/images/structured-cr.png)
+![结构化双栏：CR 资产（匿名 RigVM pin 折叠、变量/节点/连线可读）](docs/images/structured-cr.png)
 
 ### ControlRig diff 示例
 

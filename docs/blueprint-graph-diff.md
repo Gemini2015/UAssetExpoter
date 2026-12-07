@@ -87,9 +87,12 @@ AnimationTransitionGraph）与 `AnimGraphNode_*` / `AnimStateNode` / `AnimStateT
 
 非蓝图资产（DataTable/网格/纹理等）只有语义 diff 可用，图视图显示降级说明；空图/cooked 资产同样有明确提示。
 
+> 本节截图使用脱敏后的演示数据：内容路径统一为 `/Game/Demo/...`，资产名替换为
+> `BP_Sample_Player` / `ABP_Sample_Anim` / `CR_Sample_Rig`，不代表真实工程目录结构与命名。
+
 ![概览：语义与图差异 dashboard](images/blueprint-graph-diff-overview.png)
 
-![结构化双栏语义 diff：ABP_10001 默认视图（左 base / 右 mine 同构树逐行对齐）](images/structured-two-pane.png)
+![结构化双栏语义 diff：默认视图（左 base / 右 mine 同构树逐行对齐）](images/structured-two-pane.png)
 
 ![展开完整对象：两侧完整结构化内容 + 灰色未变上下文](images/structured-expanded-object.png)
 
